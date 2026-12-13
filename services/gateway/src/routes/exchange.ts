@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Pool } from "pg";
 import { appendAuditLog } from "../audit.js";
+import { checkApiKey, loadApiKeyConfig } from "../auth.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS ?? 10_000);
@@ -19,6 +20,10 @@ function header(value: string | string[] | undefined): string | undefined {
 
 export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool }): Promise<void> {
   const { pool } = opts;
+  const apiKeyConfig = loadApiKeyConfig();
+  if (apiKeyConfig.required && apiKeyConfig.keys.size === 0) {
+    app.log.warn("GATEWAY_REQUIRE_API_KEY=true but GATEWAY_API_KEYS is empty: every exchange request will get 401");
+  }
 
   app.post<{ Params: Params; Body: unknown }>(
     "/api/v1/exchange/:providerCode/:serviceCode",
@@ -37,6 +42,12 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
           error: "x-consumer-code and x-exchange-purpose headers are required",
           request_id: requestId,
         });
+      }
+
+      // --- Consumer API key -------------------------------------------------
+      const keyCheck = checkApiKey(apiKeyConfig, consumerCode, header(req.headers["x-api-key"]));
+      if (!keyCheck.ok) {
+        return reply.code(keyCheck.status).send({ error: keyCheck.error, request_id: requestId });
       }
 
       const { providerCode, serviceCode } = req.params;
@@ -85,21 +96,66 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
         return reply.code(404).send({ error: "Service not found or inactive", request_id: requestId });
       }
 
+      /**
+       * Writes an audit row for a request the gateway rejects itself. Returns a
+       * 409 reply when the x-request-id was already used; other audit failures
+       * are logged and the rejection is still returned.
+       */
+      const auditRejection = async (httpStatus: number): Promise<"duplicate" | undefined> => {
+        try {
+          await appendAuditLog(pool, {
+            requestId,
+            occurredAt: new Date(),
+            consumerId: consumer.id,
+            providerId: provider.id,
+            serviceId: service.id,
+            purposeCode,
+            httpStatus,
+            latencyMs: 0,
+          });
+        } catch (err) {
+          req.log.error({ err, requestId, httpStatus }, "audit log write failed for rejected request");
+          if ((err as { code?: string }).code === "23505") return "duplicate";
+        }
+        return undefined;
+      };
+
+      // Window is evaluated against the database clock (NOW()), the same clock
+      // that stamps audit_logs and drives the rate-limit window.
       const policy = (
-        await pool.query<{ id: string; rate_limit_per_min: number }>(
-          `SELECT id, rate_limit_per_min FROM access_policies
+        await pool.query<{
+          id: string;
+          rate_limit_per_min: number;
+          purpose_allowed: boolean;
+          not_yet_valid: boolean;
+          expired: boolean;
+        }>(
+          `SELECT id,
+                  rate_limit_per_min,
+                  $3 = ANY(allowed_purposes)                       AS purpose_allowed,
+                  valid_from > NOW()                               AS not_yet_valid,
+                  (valid_until IS NOT NULL AND valid_until <= NOW()) AS expired
+             FROM access_policies
             WHERE consumer_agency_id = $1
               AND service_id = $2
-              AND status = 'active'
-              AND (valid_from IS NULL OR valid_from <= now())
-              AND (valid_until IS NULL OR valid_until > now())
-              AND $3 = ANY(allowed_purposes)`,
+              AND status = 'active'`,
           [consumer.id, service.id, purposeCode],
         )
       ).rows[0];
-      if (!policy) {
+      if (!policy || !policy.purpose_allowed) {
         return reply.code(403).send({
           error: "No active access policy permits this consumer/service/purpose",
+          request_id: requestId,
+        });
+      }
+      if (policy.not_yet_valid || policy.expired) {
+        if ((await auditRejection(403)) === "duplicate") {
+          return reply.code(409).send({ error: "Duplicate x-request-id", request_id: requestId });
+        }
+        return reply.code(403).send({
+          error: policy.expired
+            ? "Access policy has expired (valid_until is in the past)"
+            : "Access policy is not yet valid (valid_from is in the future)",
           request_id: requestId,
         });
       }
@@ -115,23 +171,8 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
         )
       ).rows[0];
       if ((recent?.count ?? 0) >= policy.rate_limit_per_min) {
-        try {
-          await appendAuditLog(pool, {
-            requestId,
-            occurredAt: new Date(),
-            consumerId: consumer.id,
-            providerId: provider.id,
-            serviceId: service.id,
-            purposeCode,
-            httpStatus: 429,
-            latencyMs: 0,
-          });
-        } catch (err) {
-          req.log.error({ err, requestId }, "audit log write failed for rate-limited request");
-          const duplicate = (err as { code?: string }).code === "23505";
-          if (duplicate) {
-            return reply.code(409).send({ error: "Duplicate x-request-id", request_id: requestId });
-          }
+        if ((await auditRejection(429)) === "duplicate") {
+          return reply.code(409).send({ error: "Duplicate x-request-id", request_id: requestId });
         }
         return reply
           .code(429)

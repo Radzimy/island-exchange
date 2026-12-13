@@ -81,7 +81,7 @@ export type AuditChainResult =
   | { ok: true; rowCount: number }
   | { ok: false; rowCount: number; failedId: string; reason: string };
 
-interface AuditRow {
+export interface AuditRow {
   id: string;
   request_id: string;
   occurred_at: Date;
@@ -107,7 +107,14 @@ export async function verifyAuditChain(pool: Pool): Promise<AuditChainResult> {
        FROM audit_logs
       ORDER BY id ASC`,
   );
+  return verifyAuditRows(rows);
+}
 
+/**
+ * Pure chain check over rows already in id order (no database access), so the
+ * verification logic can be exercised against tampered copies of the chain.
+ */
+export function verifyAuditRows(rows: readonly AuditRow[]): AuditChainResult {
   let expectedPrev = GENESIS_HASH;
   for (const row of rows) {
     const prevHash = row.prev_hash.trim();

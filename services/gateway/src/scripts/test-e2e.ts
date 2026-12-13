@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { verifyAuditChain } from "../audit.js";
+import { checkApiKey, loadApiKeyConfig, parseApiKeys } from "../auth.js";
 import { pool } from "../db.js";
 
 const BASE_URL = process.env.GATEWAY_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const EXCHANGE_PATH = "/api/v1/exchange/CIV_REG/verify_nin";
 const DMV_EXCHANGE_PATH = "/api/v1/exchange/DMV/driver_status";
+
+// Same env the gateway reads (test:e2e loads ../../.env), so the suite passes
+// whether or not GATEWAY_REQUIRE_API_KEY is on.
+const API_KEYS = parseApiKeys(process.env.GATEWAY_API_KEYS);
+const API_KEY_REQUIRED = loadApiKeyConfig().required;
+
+// Throwaway provider used to exercise access_policies.valid_from / valid_until.
+const WINDOW_PROVIDER = "E2E_WINDOW";
 
 interface TestCase {
   name: string;
@@ -22,9 +31,13 @@ function exchange(
   path: string = EXCHANGE_PATH,
   body: unknown = { nin: "NIN-0000-TEST" },
 ): Promise<Response> {
+  // Attach the consumer's configured key unless the test sets x-api-key itself.
+  const consumerKey = headers["x-consumer-code"] && API_KEYS.get(headers["x-consumer-code"]);
+  const auth: Record<string, string> =
+    consumerKey && !("x-api-key" in headers) ? { "x-api-key": consumerKey } : {};
   return fetch(`${BASE_URL}${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", ...auth, ...headers },
     body: JSON.stringify(body),
   });
 }
@@ -52,6 +65,62 @@ async function dmvRequestsInWindow(): Promise<number> {
       WHERE a.occurred_at >= NOW() - INTERVAL '1 minute'`,
   );
   return rows[0]?.count ?? 0;
+}
+
+/**
+ * Creates E2E_WINDOW with two services and WELFARE policies whose validity
+ * window excludes NOW(): one not yet valid, one expired. Idempotent, so a
+ * crashed earlier run does not break the next one.
+ */
+async function createWindowFixtures(): Promise<void> {
+  await pool.query(
+    `INSERT INTO agencies (agency_code, name, role, public_key_pem)
+     VALUES ($1, 'E2E validity-window provider', 'provider', 'TEST_E2E_KEY')
+     ON CONFLICT (agency_code) DO NOTHING`,
+    [WINDOW_PROVIDER],
+  );
+  await pool.query(
+    `INSERT INTO services (provider_agency_id, service_code, version, upstream_url, is_active)
+     SELECT id, code, 'v1', 'http://localhost:3000/mock/civil-registry/verify-nin', true
+       FROM agencies, unnest(ARRAY['not_yet_valid', 'expired']) AS code
+      WHERE agency_code = $1
+     ON CONFLICT (provider_agency_id, service_code, version) DO NOTHING`,
+    [WINDOW_PROVIDER],
+  );
+  await pool.query(
+    `INSERT INTO access_policies
+       (consumer_agency_id, service_id, allowed_purposes, status, valid_from, valid_until)
+     SELECT c.id, s.id, ARRAY['citizenship_check'], 'active',
+            CASE s.service_code WHEN 'not_yet_valid' THEN NOW() + INTERVAL '1 day'
+                                ELSE NOW() - INTERVAL '2 days' END,
+            CASE s.service_code WHEN 'not_yet_valid' THEN NULL
+                                ELSE NOW() - INTERVAL '1 day' END
+       FROM agencies c
+       JOIN agencies p ON p.agency_code = $1
+       JOIN services s ON s.provider_agency_id = p.id
+      WHERE c.agency_code = 'WELFARE'
+     ON CONFLICT (consumer_agency_id, service_id)
+     DO UPDATE SET valid_from = EXCLUDED.valid_from,
+                   valid_until = EXCLUDED.valid_until,
+                   allowed_purposes = EXCLUDED.allowed_purposes,
+                   status = 'active'`,
+    [WINDOW_PROVIDER],
+  );
+}
+
+/** Removes the fixtures. audit_logs rows that reference them are kept (no FK). */
+async function dropWindowFixtures(): Promise<void> {
+  await pool.query(
+    `DELETE FROM access_policies
+      WHERE service_id IN (SELECT s.id FROM services s JOIN agencies p ON p.id = s.provider_agency_id
+                            WHERE p.agency_code = $1)`,
+    [WINDOW_PROVIDER],
+  );
+  await pool.query(
+    `DELETE FROM services WHERE provider_agency_id IN (SELECT id FROM agencies WHERE agency_code = $1)`,
+    [WINDOW_PROVIDER],
+  );
+  await pool.query(`DELETE FROM agencies WHERE agency_code = $1`, [WINDOW_PROVIDER]);
 }
 
 const tests: TestCase[] = [
@@ -151,6 +220,96 @@ const tests: TestCase[] = [
     },
   },
   {
+    name: "policy outside its valid_from / valid_until window returns 403 and is audited",
+    run: async () => {
+      await createWindowFixtures();
+      try {
+        for (const [serviceCode, message] of [
+          ["not_yet_valid", /not yet valid/],
+          ["expired", /expired/],
+        ] as const) {
+          const requestId = randomUUID();
+          const res = await exchange(
+            {
+              "x-request-id": requestId,
+              "x-consumer-code": "WELFARE",
+              "x-exchange-purpose": "citizenship_check",
+            },
+            `/api/v1/exchange/${WINDOW_PROVIDER}/${serviceCode}`,
+          );
+          const body: any = await res.json();
+          assert.equal(res.status, 403, `${serviceCode}: expected 403, got ${res.status}: ${JSON.stringify(body)}`);
+          assert.match(body.error, message);
+
+          const { rows } = await pool.query<{ http_status: number }>(
+            "SELECT http_status FROM audit_logs WHERE request_id = $1",
+            [requestId],
+          );
+          assert.equal(rows[0]?.http_status, 403, `${serviceCode}: expected an audit row with http_status 403`);
+        }
+      } finally {
+        await dropWindowFixtures();
+      }
+    },
+  },
+  {
+    name: "unrecognised x-api-key returns 401",
+    run: async () => {
+      const res = await exchange({
+        "x-api-key": `not-a-real-key-${randomUUID()}`,
+        "x-consumer-code": "WELFARE",
+        "x-exchange-purpose": "citizenship_check",
+      });
+      assert.equal(res.status, 401);
+    },
+  },
+  {
+    name: "x-api-key presented for a different consumer returns 403",
+    run: async () => {
+      const welfareKey = API_KEYS.get("WELFARE");
+      if (!welfareKey) {
+        console.log("    (skipped against live gateway: no WELFARE key in GATEWAY_API_KEYS)");
+      } else {
+        const res = await exchange({
+          "x-api-key": welfareKey,
+          "x-consumer-code": "DMV",
+          "x-exchange-purpose": "citizenship_check",
+        });
+        assert.equal(res.status, 403);
+      }
+      // Always cover the decision table directly, independent of server config.
+      const optional = loadApiKeyConfig({ GATEWAY_API_KEYS: "WELFARE=k1,DMV=k2" });
+      const required = loadApiKeyConfig({ GATEWAY_API_KEYS: "WELFARE=k1", GATEWAY_REQUIRE_API_KEY: "true" });
+      const status = (r: ReturnType<typeof checkApiKey>) => (r.ok ? 200 : r.status);
+      assert.equal(status(checkApiKey(optional, "WELFARE", undefined)), 200);
+      assert.equal(status(checkApiKey(optional, "WELFARE", "k1")), 200);
+      assert.equal(status(checkApiKey(optional, "WELFARE", "k2")), 403);
+      assert.equal(status(checkApiKey(optional, "WELFARE", "nope")), 401);
+      assert.equal(status(checkApiKey(required, "WELFARE", undefined)), 401);
+      assert.equal(status(checkApiKey(required, "WELFARE", "k1")), 200);
+    },
+  },
+  {
+    name: "missing x-api-key returns 401 when GATEWAY_REQUIRE_API_KEY=true",
+    run: async () => {
+      if (!API_KEY_REQUIRED) {
+        console.log("    (skipped: GATEWAY_REQUIRE_API_KEY is not true)");
+        return;
+      }
+      // Bypass exchange() so no key is attached.
+      const res = await fetch(`${BASE_URL}${EXCHANGE_PATH}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-consumer-code": "WELFARE",
+          "x-exchange-purpose": "citizenship_check",
+        },
+        body: JSON.stringify({ nin: "NIN-0000-TEST" }),
+      });
+      assert.equal(res.status, 401);
+    },
+  },
+  {
     name: "upstream validation error (empty body) is relayed as 400 and audited",
     run: async () => {
       const requestId = randomUUID();
@@ -211,7 +370,7 @@ const tests: TestCase[] = [
   },
   // Must stay last: verifies every row written by the tests above.
   {
-    name: "audit hash chain is intact (including 200 / 400 / 429 rows)",
+    name: "audit hash chain is intact (including 200 / 400 / 403 / 429 rows)",
     run: async () => {
       const result = await verifyAuditChain(pool);
       assert.ok(result.ok, result.ok ? "" : `chain broken at id=${result.failedId}: ${result.reason}`);
@@ -221,7 +380,7 @@ const tests: TestCase[] = [
         "SELECT DISTINCT http_status FROM audit_logs",
       );
       const statuses = new Set(rows.map((r) => r.http_status));
-      for (const expected of [200, 400, 429]) {
+      for (const expected of [200, 400, 403, 429]) {
         assert.ok(statuses.has(expected), `expected audit_logs to contain http_status ${expected}`);
       }
       console.log(`    (${result.rowCount} audit row(s) verified; statuses: ${[...statuses].sort().join(", ")})`);

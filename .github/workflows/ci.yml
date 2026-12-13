@@ -114,6 +114,9 @@ jobs:
       - name: Verify audit hash chain
         run: npm run verify:audit
 
+      - name: Audit tamper-detection test
+        run: npm run test:tamper
+
       - name: Gateway log
         if: always()
         run: cat "$RUNNER_TEMP/gateway.log" || true
