@@ -76,3 +76,73 @@ export async function appendAuditLog(pool: Pool, entry: AuditEntry): Promise<str
     client.release();
   }
 }
+
+export type AuditChainResult =
+  | { ok: true; rowCount: number }
+  | { ok: false; rowCount: number; failedId: string; reason: string };
+
+interface AuditRow {
+  id: string;
+  request_id: string;
+  occurred_at: Date;
+  consumer_agency_id: string;
+  provider_agency_id: string;
+  service_id: string;
+  purpose_code: string;
+  http_status: number;
+  latency_ms: number;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+/**
+ * Walks audit_logs in id order, checking that every prev_hash links to the
+ * previous row's entry_hash (starting at GENESIS) and that every entry_hash
+ * matches a fresh recomputation. Stops at the first broken row.
+ */
+export async function verifyAuditChain(pool: Pool): Promise<AuditChainResult> {
+  const { rows } = await pool.query<AuditRow>(
+    `SELECT id, request_id, occurred_at, consumer_agency_id, provider_agency_id, service_id,
+            purpose_code, http_status, latency_ms, prev_hash, entry_hash
+       FROM audit_logs
+      ORDER BY id ASC`,
+  );
+
+  let expectedPrev = GENESIS_HASH;
+  for (const row of rows) {
+    const prevHash = row.prev_hash.trim();
+    const entryHash = row.entry_hash.trim();
+
+    if (prevHash !== expectedPrev) {
+      return {
+        ok: false,
+        rowCount: rows.length,
+        failedId: row.id,
+        reason: `prev_hash ${prevHash} does not match previous entry_hash ${expectedPrev}`,
+      };
+    }
+
+    const recomputed = computeEntryHash(prevHash, {
+      requestId: row.request_id,
+      occurredAt: row.occurred_at,
+      consumerId: row.consumer_agency_id,
+      providerId: row.provider_agency_id,
+      serviceId: row.service_id,
+      purposeCode: row.purpose_code,
+      httpStatus: row.http_status,
+      latencyMs: row.latency_ms,
+    });
+    if (recomputed !== entryHash) {
+      return {
+        ok: false,
+        rowCount: rows.length,
+        failedId: row.id,
+        reason: `entry_hash ${entryHash} does not match recomputed ${recomputed}`,
+      };
+    }
+
+    expectedPrev = entryHash;
+  }
+
+  return { ok: true, rowCount: rows.length };
+}

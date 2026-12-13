@@ -43,14 +43,22 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
 
       // --- Resolve parties and service -------------------------------------
       const consumer = (
-        await pool.query<{ id: string }>(
-          `SELECT id FROM agencies
-            WHERE agency_code = $1 AND status = 'active' AND role IN ('consumer', 'both')`,
+        await pool.query<{ id: string; role: string; status: string }>(
+          `SELECT id, role, status FROM agencies WHERE agency_code = $1`,
           [consumerCode],
         )
       ).rows[0];
       if (!consumer) {
-        return reply.code(403).send({ error: "Unknown or inactive consumer agency", request_id: requestId });
+        return reply.code(404).send({ error: "Consumer agency not found", request_id: requestId });
+      }
+      if (consumer.status !== "active") {
+        return reply.code(403).send({ error: "Consumer agency is not active", request_id: requestId });
+      }
+      if (consumer.role !== "consumer" && consumer.role !== "both") {
+        return reply.code(403).send({
+          error: "Agency is not permitted to consume services",
+          request_id: requestId,
+        });
       }
 
       const provider = (
@@ -78,8 +86,8 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
       }
 
       const policy = (
-        await pool.query<{ id: string }>(
-          `SELECT id FROM access_policies
+        await pool.query<{ id: string; rate_limit_per_min: number }>(
+          `SELECT id, rate_limit_per_min FROM access_policies
             WHERE consumer_agency_id = $1
               AND service_id = $2
               AND status = 'active'
@@ -94,6 +102,44 @@ export async function exchangeRoutes(app: FastifyInstance, opts: { pool: Pool })
           error: "No active access policy permits this consumer/service/purpose",
           request_id: requestId,
         });
+      }
+
+      // --- Rate limit -------------------------------------------------------
+      const recent = (
+        await pool.query<{ count: number }>(
+          `SELECT count(*)::int AS count FROM audit_logs
+            WHERE consumer_agency_id = $1
+              AND service_id = $2
+              AND occurred_at >= NOW() - INTERVAL '1 minute'`,
+          [consumer.id, service.id],
+        )
+      ).rows[0];
+      if ((recent?.count ?? 0) >= policy.rate_limit_per_min) {
+        try {
+          await appendAuditLog(pool, {
+            requestId,
+            occurredAt: new Date(),
+            consumerId: consumer.id,
+            providerId: provider.id,
+            serviceId: service.id,
+            purposeCode,
+            httpStatus: 429,
+            latencyMs: 0,
+          });
+        } catch (err) {
+          req.log.error({ err, requestId }, "audit log write failed for rate-limited request");
+          const duplicate = (err as { code?: string }).code === "23505";
+          if (duplicate) {
+            return reply.code(409).send({ error: "Duplicate x-request-id", request_id: requestId });
+          }
+        }
+        return reply
+          .code(429)
+          .header("retry-after", "60")
+          .send({
+            error: `Rate limit of ${policy.rate_limit_per_min} requests/min exceeded`,
+            request_id: requestId,
+          });
       }
 
       // --- Forward to upstream ---------------------------------------------
