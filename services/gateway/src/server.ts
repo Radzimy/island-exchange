@@ -1,5 +1,6 @@
 import Fastify from "fastify";
 import { pool } from "./db.js";
+import { catalogRoutes } from "./routes/catalog.js";
 import { exchangeRoutes } from "./routes/exchange.js";
 import { mockRoutes } from "./routes/mock.js";
 
@@ -28,6 +29,7 @@ app.get("/api/v1/health", async (_req, reply) => {
 
 await app.register(mockRoutes);
 await app.register(exchangeRoutes, { pool });
+await app.register(catalogRoutes, { pool });
 
 const start = async () => {
   try {
