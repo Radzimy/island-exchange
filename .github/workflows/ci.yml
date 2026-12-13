@@ -28,3 +28,96 @@ jobs:
 
       - name: Typecheck TypeScript
         run: npx tsc --noEmit
+
+  gateway-e2e:
+    name: Gateway e2e (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: exchange_admin
+          POSTGRES_PASSWORD: exchange_pass
+          POSTGRES_DB: island_exchange
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U exchange_admin -d island_exchange"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://exchange_admin:exchange_pass@localhost:5432/island_exchange
+      PORT: "3000"
+    defaults:
+      run:
+        working-directory: services/gateway
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: services/gateway/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply migrations and seeds
+        working-directory: db/migrations
+        run: |
+          shopt -s nullglob
+          files=(*.sql)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No SQL files found in db/migrations" >&2
+            exit 1
+          fi
+          # Glob expansion is sorted alphabetically (LC_ALL=C for a stable byte order).
+          for f in $(LC_ALL=C printf '%s\n' "${files[@]}" | sort); do
+            echo "Applying $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Write .env for npm scripts
+        # test:e2e and verify:audit load ../../.env via node --env-file.
+        run: |
+          printf 'DATABASE_URL=%s\nPORT=%s\n' "$DATABASE_URL" "$PORT" > ../../.env
+
+      - name: Start gateway in background
+        run: |
+          nohup npx tsx src/server.ts > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/gateway.pid"
+
+      - name: Wait for gateway health
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/v1/health || true)
+            if [ "$code" = "200" ]; then
+              echo "Gateway healthy after ${i} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Gateway did not become healthy (last status: $code)" >&2
+          cat "$RUNNER_TEMP/gateway.log" >&2
+          exit 1
+
+      - name: Typecheck TypeScript
+        run: npx tsc --noEmit
+
+      - name: Run e2e tests
+        run: npm run test:e2e
+
+      - name: Verify audit hash chain
+        run: npm run verify:audit
+
+      - name: Gateway log
+        if: always()
+        run: cat "$RUNNER_TEMP/gateway.log" || true
+
+      - name: Stop gateway
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/gateway.pid")" 2>/dev/null || true
