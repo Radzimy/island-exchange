@@ -6,7 +6,16 @@ export const ENTRY_POINTS = ["CIVIL_REGISTRY", "ISLANDER_STATUS", "IMMIGRATION"]
 export type EntryPoint = (typeof ENTRY_POINTS)[number];
 
 export type AllocationOutcome = "NEW_UIN_ALLOCATED" | "EXISTING_UIN_LINKED";
-export type BiometricStatus = "DEFERRED_INFANT" | "ABIS_NO_MATCH" | "ABIS_MATCHED";
+export type BiometricStatus =
+  | "DEFERRED_INFANT"
+  | "DEFERRED_CHILD"
+  | "ABIS_NO_MATCH"
+  | "ABIS_MATCHED"
+  /** Linked to an existing UIN on records alone, with no ABIS search behind it. */
+  | "RECORD_MATCHED";
+
+/** Face and fingerprints are first captured at this age, so ABIS cannot search younger children. */
+export const BIOMETRIC_MIN_AGE = 12;
 
 export interface AllocateUinInput {
   /** Retries with the same key and the same details return the original UIN. */
@@ -21,12 +30,24 @@ export interface AllocateUinInput {
   sex?: string | null;
   motherUin?: string | null;
   fatherUin?: string | null;
-  /** 1:N ABIS search result. Required for ISLANDER_STATUS and IMMIGRATION. */
+  /**
+   * 1:N ABIS search result. Required for a new ISLANDER_STATUS or IMMIGRATION UIN
+   * from age 12; younger children are only checked against registry records.
+   */
   biometricDedup?: {
     performed: boolean;
     abisSearchRef?: string | null;
     matchedUin?: string | null;
   } | null;
+  /** An officer's decision that the applicant is none of the possible duplicates found. */
+  duplicateReview?: { reviewedBy: string; notDuplicateOf: string[] } | null;
+}
+
+export interface PossibleDuplicate {
+  uin: string;
+  full_name: string;
+  date_of_birth: string;
+  life_status: string;
 }
 
 export interface UinAllocation {
@@ -45,6 +66,7 @@ export class UinAllocationError extends Error {
     readonly statusCode: 400 | 404 | 409 | 422,
     readonly code: string,
     message: string,
+    readonly candidates?: PossibleDuplicate[],
   ) {
     super(message);
     this.name = "UinAllocationError";
@@ -113,8 +135,14 @@ const SCHEMA_SQL = `
     outcome           TEXT NOT NULL
                       CHECK (outcome IN ('NEW_UIN_ALLOCATED', 'EXISTING_UIN_LINKED')),
     biometric_status  TEXT NOT NULL
-                      CHECK (biometric_status IN ('DEFERRED_INFANT', 'ABIS_NO_MATCH', 'ABIS_MATCHED')),
+                      CHECK (biometric_status IN (
+                        'DEFERRED_INFANT', 'DEFERRED_CHILD', 'ABIS_NO_MATCH',
+                        'ABIS_MATCHED', 'RECORD_MATCHED'
+                      )),
     abis_search_ref   TEXT,
+    -- Set when an officer ruled out possible duplicates found in the registry.
+    reviewed_by       TEXT,
+    not_duplicate_of  TEXT[],
     allocated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   CREATE INDEX IF NOT EXISTS uin_allocations_uin_idx ON uin_allocations (uin);
@@ -129,6 +157,13 @@ const SCHEMA_SQL = `
     UNIQUE (entry_point, agency_record_ref)
   );
   CREATE INDEX IF NOT EXISTS person_agency_links_uin_idx ON person_agency_links (uin);
+
+  -- People whose face and fingerprints the NID has enrolled, so ABIS can find them.
+  CREATE TABLE IF NOT EXISTS person_biometrics (
+    uin             TEXT PRIMARY KEY REFERENCES persons(uin),
+    abis_search_ref TEXT NOT NULL,
+    enrolled_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
 `;
 
 const schemaReady = new WeakMap<Pool, Promise<void>>();
@@ -158,6 +193,24 @@ export function isCalendarDate(value: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
+/** Today's date in the TCI as YYYY-MM-DD, whatever time zone the server runs in. */
+export function todayInTci(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "America/Grand_Turk" });
+}
+
+/** The same day `years` later; 29 February becomes 1 March in a common year. */
+export function addYears(date: string, years: number): string {
+  const moved = new Date(`${date}T00:00:00Z`);
+  moved.setUTCFullYear(moved.getUTCFullYear() + years);
+  return moved.toISOString().slice(0, 10);
+}
+
+function isUnderBiometricAge(dateOfBirth: string): boolean {
+  const today = todayInTci();
+  const twelfthBirthdayCutoff = `${Number(today.slice(0, 4)) - BIOMETRIC_MIN_AGE}${today.slice(4)}`;
+  return dateOfBirth > twelfthBirthdayCutoff;
+}
+
 function clean(value: string | null | undefined): string | null {
   return value?.trim() || null;
 }
@@ -173,19 +226,11 @@ function normalize(input: AllocateUinInput) {
   }
 
   const isNewborn = input.entryPoint === "CIVIL_REGISTRY";
-  const dedupPerformed = input.biometricDedup?.performed === true;
   const abisSearchRef = clean(input.biometricDedup?.abisSearchRef);
   const matchedUin = clean(input.biometricDedup?.matchedUin);
 
   if (isNewborn && matchedUin) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "matched_uin does not apply to CIVIL_REGISTRY newborns");
-  }
-  if (!isNewborn && !matchedUin && !(dedupPerformed && abisSearchRef)) {
-    throw new UinAllocationError(
-      422,
-      "BIOMETRIC_DEDUP_REQUIRED",
-      `${input.entryPoint} requires a completed 1:N ABIS search: send biometric_dedup with performed=true and abis_search_ref, or matched_uin for a returning person`,
-    );
   }
 
   const fullName = clean(input.fullName);
@@ -193,6 +238,9 @@ function normalize(input: AllocateUinInput) {
   const sex = clean(input.sex);
   if (dateOfBirth && !isCalendarDate(dateOfBirth)) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "date_of_birth must be a valid YYYY-MM-DD date");
+  }
+  if (dateOfBirth && dateOfBirth > todayInTci()) {
+    throw new UinAllocationError(400, "INVALID_REQUEST", "date_of_birth must not be in the future");
   }
   if (sex && !["M", "F", "U"].includes(sex)) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "sex must be M, F or U");
@@ -204,11 +252,10 @@ function normalize(input: AllocateUinInput) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "full_name is required for a new UIN");
   }
 
-  const biometricStatus: BiometricStatus = isNewborn
-    ? "DEFERRED_INFANT"
-    : matchedUin
-      ? "ABIS_MATCHED"
-      : "ABIS_NO_MATCH";
+  const reviewedBy = clean(input.duplicateReview?.reviewedBy);
+  if (input.duplicateReview && !reviewedBy) {
+    throw new UinAllocationError(400, "INVALID_REQUEST", "duplicate_review needs reviewed_by");
+  }
 
   return {
     idempotencyKey,
@@ -219,9 +266,11 @@ function normalize(input: AllocateUinInput) {
     sex,
     motherUin: clean(input.motherUin),
     fatherUin: clean(input.fatherUin),
+    abisSearchCompleted: input.biometricDedup?.performed === true && abisSearchRef !== null,
     abisSearchRef,
     matchedUin,
-    biometricStatus,
+    reviewedBy,
+    notDuplicateOf: (input.duplicateReview?.notDuplicateOf ?? []).map((uin) => uin.trim()).sort(),
   };
 }
 
@@ -255,9 +304,9 @@ function toAllocation(row: AllocationRow, idempotentReplay: boolean): UinAllocat
  * The matched UIN is checked against the registry, not the 12-digit format:
  * people registered before the format change keep their original lifelong UIN.
  */
-async function requireMatchedPerson(client: PoolClient, uin: string): Promise<void> {
-  const res = await client.query<{ life_status: string }>(
-    "SELECT life_status FROM persons WHERE uin = $1 FOR SHARE",
+async function requireMatchedPerson(client: PoolClient, uin: string, dateOfBirth: string | null): Promise<void> {
+  const res = await client.query<{ life_status: string; date_of_birth: string }>(
+    "SELECT life_status, date_of_birth::text AS date_of_birth FROM persons WHERE uin = $1 FOR SHARE",
     [uin],
   );
   const person = res.rows[0];
@@ -265,8 +314,100 @@ async function requireMatchedPerson(client: PoolClient, uin: string): Promise<vo
     throw new UinAllocationError(404, "MATCHED_UIN_NOT_FOUND", `matched_uin ${uin} is not in the population registry`);
   }
   if (person.life_status === "DECEASED") {
-    throw new UinAllocationError(409, "MATCHED_PERSON_DECEASED", `matched_uin ${uin} is registered as deceased; review the ABIS match`);
+    throw new UinAllocationError(409, "MATCHED_PERSON_DECEASED", `matched_uin ${uin} is registered as deceased; review the match`);
   }
+  // Guards against a mistyped UIN attaching someone else's record.
+  if (dateOfBirth && dateOfBirth !== person.date_of_birth) {
+    throw new UinAllocationError(409, "MATCHED_PERSON_MISMATCH", `matched_uin ${uin} has a different date of birth in the population registry`);
+  }
+}
+
+/**
+ * Covers the people an ABIS search cannot find: compares date of birth, name and
+ * parents' UINs with the registry. Any two of the three agreeing is a possible
+ * duplicate, which an officer must either link (matched_uin) or rule out
+ * (duplicate_review). Twins are expected to land here.
+ *
+ * A child under 12 is compared with everyone. An applicant ABIS has already
+ * searched for is compared only with people who have no biometrics on record,
+ * such as those first registered as children or before the allocator existed.
+ */
+async function checkRegistryDuplicates(
+  client: PoolClient,
+  input: NormalizedInput,
+  compareWith: "EVERYONE" | "WITHOUT_BIOMETRICS",
+): Promise<string[]> {
+  // One check at a time, so two requests for the same person can't both find nothing.
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('uin_registry_duplicate_check', 0))");
+
+  const parentUins = [input.motherUin, input.fatherUin].filter((uin) => uin !== null);
+  if (parentUins.length > 0) {
+    const known = await client.query<{ uin: string }>("SELECT uin FROM persons WHERE uin = ANY($1)", [parentUins]);
+    const missing = parentUins.find((uin) => !known.rows.some((row) => row.uin === uin));
+    if (missing) {
+      throw new UinAllocationError(404, "PARENT_UIN_NOT_FOUND", `Parent ${missing} is not in the population registry`);
+    }
+  }
+
+  const res = await client.query<PossibleDuplicate>(
+    `SELECT uin, full_name, date_of_birth::text AS date_of_birth, life_status
+       FROM (SELECT p.*,
+                    date_of_birth = $1::date AS same_dob,
+                    lower(regexp_replace(btrim(full_name), '\\s+', ' ', 'g'))
+                      = lower(regexp_replace($2::text, '\\s+', ' ', 'g')) AS same_name,
+                    COALESCE(mother_uin = ANY($3::text[]), FALSE)
+                      OR COALESCE(father_uin = ANY($3::text[]), FALSE) AS same_parent
+               FROM persons p) AS compared
+      WHERE ((same_dob AND same_name) OR (same_dob AND same_parent) OR (same_name AND same_parent))
+        AND ($4 OR NOT (
+              EXISTS (SELECT 1 FROM person_biometrics b WHERE b.uin = compared.uin)
+              OR EXISTS (
+                SELECT 1 FROM uin_allocations a
+                 WHERE a.uin = compared.uin
+                   AND a.biometric_status IN ('ABIS_NO_MATCH', 'ABIS_MATCHED'))))
+      ORDER BY uin`,
+    [input.dateOfBirth, input.fullName, parentUins, compareWith === "EVERYONE"],
+  );
+
+  const unreviewed = res.rows.filter((row) => !input.notDuplicateOf.includes(row.uin));
+  if (unreviewed.length > 0) {
+    throw new UinAllocationError(
+      409,
+      "POSSIBLE_DUPLICATE",
+      "This person may already be registered. An officer must link the existing person with matched_uin, or send duplicate_review listing every candidate as not_duplicate_of",
+      unreviewed,
+    );
+  }
+  return res.rows.map((row) => row.uin);
+}
+
+interface DuplicateCheck {
+  biometricStatus: BiometricStatus;
+  /** Possible duplicates an officer ruled out; empty when none were found. */
+  clearedUins: string[];
+}
+
+async function checkDuplicates(client: PoolClient, input: NormalizedInput): Promise<DuplicateCheck> {
+  if (input.entryPoint === "CIVIL_REGISTRY") return { biometricStatus: "DEFERRED_INFANT", clearedUins: [] };
+
+  if (input.matchedUin) {
+    await requireMatchedPerson(client, input.matchedUin, input.dateOfBirth);
+    return { biometricStatus: input.abisSearchCompleted ? "ABIS_MATCHED" : "RECORD_MATCHED", clearedUins: [] };
+  }
+  if (input.dateOfBirth && isUnderBiometricAge(input.dateOfBirth)) {
+    return { biometricStatus: "DEFERRED_CHILD", clearedUins: await checkRegistryDuplicates(client, input, "EVERYONE") };
+  }
+  if (!input.abisSearchCompleted) {
+    throw new UinAllocationError(
+      422,
+      "BIOMETRIC_DEDUP_REQUIRED",
+      `${input.entryPoint} requires a completed 1:N ABIS search from age ${BIOMETRIC_MIN_AGE}: send biometric_dedup with performed=true and abis_search_ref, or matched_uin for a returning person`,
+    );
+  }
+  return {
+    biometricStatus: "ABIS_NO_MATCH",
+    clearedUins: await checkRegistryDuplicates(client, input, "WITHOUT_BIOMETRICS"),
+  };
 }
 
 async function registerNewPerson(client: PoolClient, input: NormalizedInput): Promise<string> {
@@ -321,13 +462,8 @@ export async function allocateUin(nprPool: Pool, rawInput: AllocateUinInput): Pr
       return toAllocation(prior.rows[0], true);
     }
 
-    let uin: string;
-    if (input.matchedUin) {
-      await requireMatchedPerson(client, input.matchedUin);
-      uin = input.matchedUin;
-    } else {
-      uin = await registerNewPerson(client, input);
-    }
+    const { biometricStatus, clearedUins } = await checkDuplicates(client, input);
+    const uin = input.matchedUin ?? (await registerNewPerson(client, input));
 
     const link = await client.query(
       `INSERT INTO person_agency_links (uin, entry_point, agency_record_ref)
@@ -353,8 +489,8 @@ export async function allocateUin(nprPool: Pool, rawInput: AllocateUinInput): Pr
     const inserted = await client.query<AllocationRow>(
       `INSERT INTO uin_allocations (
          idempotency_key, request_hash, uin, entry_point, agency_record_ref,
-         outcome, biometric_status, abis_search_ref
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         outcome, biometric_status, abis_search_ref, reviewed_by, not_duplicate_of
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        RETURNING *`,
       [
         input.idempotencyKey,
@@ -363,8 +499,10 @@ export async function allocateUin(nprPool: Pool, rawInput: AllocateUinInput): Pr
         input.entryPoint,
         input.agencyRecordRef,
         input.matchedUin ? "EXISTING_UIN_LINKED" : "NEW_UIN_ALLOCATED",
-        input.biometricStatus,
+        biometricStatus,
         input.abisSearchRef,
+        clearedUins.length > 0 ? input.reviewedBy : null,
+        clearedUins.length > 0 ? clearedUins : null,
       ],
     );
     return toAllocation(inserted.rows[0]!, false);
