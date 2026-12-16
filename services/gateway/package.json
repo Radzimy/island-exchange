@@ -9,6 +9,7 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "verify:audit": "node --env-file=../../.env ./node_modules/.bin/tsx src/scripts/verify-audit.ts",
     "test:e2e": "node --env-file=../../.env ./node_modules/.bin/tsx src/scripts/test-e2e.ts",
+    "test:agencies": "node --env-file-if-exists=../../.env ./node_modules/.bin/tsx src/scripts/test-agencies.ts",
     "test:tamper": "node --env-file-if-exists=../../.env ./node_modules/.bin/tsx src/scripts/test-tamper.ts"
   },
   "keywords": [],
