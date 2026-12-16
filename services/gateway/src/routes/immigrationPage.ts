@@ -13,15 +13,15 @@ export const immigrationPage = agencyPage({
     <label>Middle name<input name="middleName" /></label>
     <label>Surname<input name="surname" required /></label>
     <label>Sex<select name="sex"><option>F</option><option>M</option><option>U</option></select></label>
-    <label>Date of birth<input name="dateOfBirth" type="date" required /></label>
+    <label>Date of birth<input name="dateOfBirth" data-date required /></label>
     <label>Citizenship<input name="citizenship" required /></label>
     <label>Marital status<select name="maritalStatus"><option>SINGLE</option><option>MARRIED</option><option>SEPARATED</option><option>DIVORCED</option><option>WIDOWED</option></select></label>
     <label>Address in the TCI<input name="address" required /></label>
     <label>Mother's UIN (if known)<input name="motherUin" /></label>
     <label>Father's UIN (if known)<input name="fatherUin" /></label>
     <label>TCI birth certificate no. (if born here)<input name="birthCertificateNo" /></label>
-    <label>Valid from<input name="validFrom" type="date" required /></label>
-    <label>Valid until<input name="validUntil" type="date" required /></label>
+    <label>Valid from<input name="validFrom" data-date required /></label>
+    <label>Valid until<input name="validUntil" data-date required /></label>
     <button>Submit application</button>
   </form>
 </div>
@@ -37,8 +37,8 @@ export const immigrationPage = agencyPage({
 <dialog id="renew-dialog">
   <h2 id="renew-title"></h2>
   <form id="renew-form">
-    <label>Valid from<input name="validFrom" type="date" required /></label>
-    <label>Valid until<input name="validUntil" type="date" required /></label>
+    <label>Valid from<input name="validFrom" data-date required /></label>
+    <label>Valid until<input name="validUntil" data-date required /></label>
     <label>New address (if changed)<input name="address" /></label>
     <label>New surname (if changed)<input name="surname" /></label>
     <label>Marital status<select name="maritalStatus"><option value="">No change</option><option>SINGLE</option><option>MARRIED</option><option>SEPARATED</option><option>DIVORCED</option><option>WIDOWED</option></select></label>

@@ -16,6 +16,7 @@ import { AgencyError } from "../services/agencyCommon.js";
 import { grantStatusAtBirth, nameChild, type ChildName } from "../services/births.js";
 import { scheduleDailyUpdates } from "../services/dailyUpdates.js";
 import { text } from "./agencySchemas.js";
+import { dateFieldsScript } from "./dateFields.js";
 import { immigrationRoutes } from "./immigration.js";
 import { islanderStatusRoutes } from "./islanderStatus.js";
 import { nibRoutes } from "./nib.js";
@@ -704,7 +705,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 <div id="banner"></div>
 <div class="grid">
 <div class="card">
-  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-father" placeholder="Father UIN (if known)" style="width:150px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" type="date" value="2026-12-15" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
+  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-father" placeholder="Father UIN (if known)" style="width:150px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" data-date style="width:100px" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
   <div id="hospital-box">Loading...</div>
 </div>
 <div class="card">
@@ -831,14 +832,18 @@ async function loadState() {
   }
 }
 loadState();
+${dateFieldsScript}
+const eventDate = document.getElementById("nr-date");
+eventDate.value = new Date().toLocaleDateString("en-GB", { timeZone: "America/Grand_Turk" });
 async function createReturn() {
 try {
+if (!isoDate(eventDate)) throw new Error("enter the date as DD/MM/YYYY");
 const payload = {
   eventType: document.getElementById("nr-type").value,
   motherUin: document.getElementById("nr-mother").value,
   fatherUin: document.getElementById("nr-father").value || null,
   subjectUin: document.getElementById("nr-subject").value || null,
-  eventDate: document.getElementById("nr-date").value,
+  eventDate: isoDate(eventDate),
   sex: document.getElementById("nr-sex").value
 };
 const res = await fetch("/api/v1/step2/hospital/create-return", {

@@ -1,3 +1,5 @@
+import { dateFieldsScript } from "./dateFields.js";
+
 // Shared by the agency pages (Immigration, Islander Status, NID, NIB): layout, helpers, and
 // approving or rejecting an application, including possible-duplicate review.
 // Values from the database are only ever inserted with textContent.
@@ -79,8 +81,11 @@ async function api(path, body) {
   if (!res.ok) throw Object.assign(new Error(data.code === "FST_ERR_VALIDATION" ? data.message : data.error), data.candidates ? { candidates: data.candidates } : {});
   return data;
 }
-// Blank fields are left out of the request.
-const values = (form) => Object.fromEntries([...new FormData(form)].filter(([, v]) => String(v).trim() !== ""));
+${dateFieldsScript}
+// Blank fields are left out of the request, and dates are sent as YYYY-MM-DD.
+const values = (form) => Object.fromEntries([...new FormData(form)]
+  .filter(([, v]) => String(v).trim() !== "")
+  .map(([name, v]) => { const field = form.elements[name]; return [name, field.dataset?.date === undefined ? v : isoDate(field)]; }));
 
 function table(id, headings, rows) {
   const row = (tag, cells) => {
