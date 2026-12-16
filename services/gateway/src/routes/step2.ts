@@ -1,0 +1,824 @@
+import crypto from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { createAgencyPools } from "../agencyPools.js";
+import { pool } from "../db.js";
+import { appendAuditLog as appendToAuditChain } from "../audit.js";
+import {
+  allocateUin,
+  ENTRY_POINTS,
+  isCalendarDate,
+  UinAllocationError,
+  type EntryPoint,
+} from "../services/uinAllocator.js";
+import { inTransaction } from "../transaction.js";
+
+interface AllocateUinBody {
+  idempotency_key: string;
+  entry_point: EntryPoint;
+  agency_record_ref: string;
+  full_name?: string | null;
+  date_of_birth?: string | null;
+  sex?: string | null;
+  mother_uin?: string | null;
+  father_uin?: string | null;
+  biometric_dedup?: {
+    performed: boolean;
+    abis_search_ref?: string | null;
+    matched_uin?: string | null;
+  } | null;
+}
+
+const nullableText = { type: ["string", "null"], maxLength: 200 };
+const allocateUinBodySchema = {
+  type: "object",
+  required: ["idempotency_key", "entry_point", "agency_record_ref"],
+  properties: {
+    idempotency_key: { type: "string", minLength: 1, maxLength: 200 },
+    entry_point: { type: "string", enum: ENTRY_POINTS },
+    agency_record_ref: { type: "string", minLength: 1, maxLength: 200 },
+    full_name: nullableText,
+    date_of_birth: nullableText,
+    sex: nullableText,
+    mother_uin: nullableText,
+    father_uin: nullableText,
+    biometric_dedup: {
+      type: ["object", "null"],
+      required: ["performed"],
+      properties: {
+        performed: { type: "boolean" },
+        abis_search_ref: nullableText,
+        matched_uin: nullableText,
+      },
+    },
+  },
+};
+
+interface CreateReturnBody {
+  eventType: "BIRTH" | "DEATH";
+  motherUin?: string | null;
+  subjectUin?: string | null;
+  eventDate: string;
+  sex?: "M" | "F" | "U";
+}
+
+const createReturnBodySchema = {
+  type: "object",
+  required: ["eventType", "eventDate"],
+  properties: {
+    eventType: { type: "string", enum: ["BIRTH", "DEATH"] },
+    motherUin: nullableText,
+    subjectUin: nullableText,
+    eventDate: { type: "string" },
+    sex: { type: "string", enum: ["M", "F", "U"] },
+  },
+};
+
+function agencyUuid(name: string): string {
+const hex = crypto.createHash("sha256").update(name).digest("hex");
+return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Records a step2 action on the shared audit hash chain. The audit request_id is
+ * derived from the action and its request, so each action on a request gets its
+ * own entry, and a retry of an action already recorded is a no-op.
+ */
+async function appendAuditLog(params: {
+  sourceSystem: string;
+  targetSystem: string;
+  action: string;
+  requestId: string;
+  outcome: string;
+  // Context the audit_logs table has no columns for; not persisted.
+  actorRole?: string;
+  actorId?: string;
+  uinOrRef?: string | null;
+  details?: Record<string, unknown>;
+}): Promise<void> {
+  const startedAt = Date.now();
+  const outcome = params.outcome.toUpperCase();
+  const requestId = agencyUuid(`${params.action}:${params.requestId}`);
+
+  const existing = await pool.query("SELECT 1 FROM audit_logs WHERE request_id = $1", [requestId]);
+  if (existing.rows.length > 0) return;
+
+  try {
+    await appendToAuditChain(pool, {
+      requestId,
+      occurredAt: new Date(),
+      consumerId: agencyUuid(params.sourceSystem),
+      providerId: agencyUuid(params.targetSystem),
+      serviceId: agencyUuid(`${params.sourceSystem}:${params.targetSystem}:${params.action}`),
+      purposeCode: params.action.slice(0, 64) || "STEP2_EXCHANGE",
+      httpStatus: outcome.includes("FAIL") || outcome.includes("ERROR") ? 500 : 200,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    });
+  } catch (err) {
+    // A concurrent retry recorded the same action first.
+    if ((err as { code?: string }).code !== "23505") throw err;
+  }
+}
+
+export async function step2Routes(app: FastifyInstance) {
+  const baseUrl = process.env.DATABASE_URL || String((pool as { options?: { connectionString?: string } }).options?.connectionString || "postgresql://postgres:postgres@127.0.0.1:5432/postgres");
+  const agencyPools = createAgencyPools(baseUrl);
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof UinAllocationError) {
+      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+    }
+    throw err;
+  });
+
+  app.post<{ Body: AllocateUinBody }>(
+    "/api/v1/uin/allocate",
+    { schema: { body: allocateUinBodySchema } },
+    async (req, reply) => {
+      const body = req.body;
+      const dedup = body.biometric_dedup;
+      const allocation = await allocateUin(agencyPools.nprNid, {
+        idempotencyKey: body.idempotency_key,
+        entryPoint: body.entry_point,
+        agencyRecordRef: body.agency_record_ref,
+        fullName: body.full_name ?? null,
+        dateOfBirth: body.date_of_birth ?? null,
+        sex: body.sex ?? null,
+        motherUin: body.mother_uin ?? null,
+        fatherUin: body.father_uin ?? null,
+        biometricDedup: dedup
+          ? {
+              performed: dedup.performed,
+              abisSearchRef: dedup.abis_search_ref ?? null,
+              matchedUin: dedup.matched_uin ?? null,
+            }
+          : null,
+      });
+
+      // Also runs on replays: appendAuditLog skips requests it already recorded,
+      // so a retry fills in the entry if the first attempt failed at this point.
+      await appendAuditLog({
+        sourceSystem: allocation.entryPoint,
+        targetSystem: "NPR",
+        action: allocation.outcome,
+        requestId: `UIN-ALLOCATE:${body.idempotency_key.trim()}`,
+        uinOrRef: allocation.uin,
+        outcome: "SUCCESS",
+        details: {
+          agencyRecordRef: allocation.agencyRecordRef,
+          biometricStatus: allocation.biometricStatus,
+          abisSearchRef: allocation.abisSearchRef,
+        },
+      });
+
+      const isNew = allocation.outcome === "NEW_UIN_ALLOCATED" && !allocation.idempotentReplay;
+      reply.code(isNew ? 201 : 200);
+      return allocation;
+    },
+  );
+
+app.get("/api/v1/step2/state", async (_req, reply) => {
+try {
+  const [hospitalReturns, civilReturns, birthRecords, deathRecords, nprPeople, nhipMembers, nhipQueue, auditLogs] =
+    await Promise.all([
+      agencyPools.hospital.query(
+        `SELECT id, hospital_return_no, event_type, subject_uin, mother_uin, father_uin,
+                event_date, sex, facility_code, status, exchanged_request_id, created_at
+         FROM vital_event_returns
+         ORDER BY id ASC`
+      ),
+      agencyPools.civilRegistry.query(
+        `SELECT id, request_id, source_system, hospital_return_no, event_type,
+                subject_uin, mother_uin, father_uin, event_date, sex,
+                verification_status, civil_status, certificate_no, created_at, committed_at
+         FROM staged_vital_returns
+         ORDER BY id DESC`
+      ),
+      agencyPools.civilRegistry.query(
+        `SELECT id, birth_reg_no, certificate_no, child_uin, mother_uin, father_uin,
+                date_of_birth, sex, place_of_birth, status, created_at
+         FROM birth_records
+         ORDER BY id DESC`
+      ),
+      agencyPools.civilRegistry.query(
+        `SELECT id, death_reg_no, certificate_no, deceased_uin, date_of_death,
+                place_of_death, status, created_at
+         FROM death_records
+         ORDER BY id DESC`
+      ),
+      agencyPools.nprNid.query(
+        `SELECT uin, full_name, date_of_birth, date_of_death, sex, life_status,
+                mother_uin, father_uin, updated_at
+         FROM persons
+         ORDER BY uin ASC`
+      ),
+      agencyPools.nhip.query(
+        `SELECT member_no, uin, full_name, date_of_birth, date_of_death,
+                coverage_status, hold_reason, last_npr_sync_at, updated_at
+         FROM members
+         ORDER BY member_no ASC`
+      ),
+      agencyPools.nhip.query(
+        `SELECT id, event_id, uin, event_type, payload, review_status,
+                reviewed_by, reviewed_at, created_at
+         FROM event_review_queue
+         ORDER BY id DESC`
+      ),
+      pool.query(
+        `SELECT id, request_id, occurred_at, consumer_agency_id, provider_agency_id, service_id, purpose_code, http_status, latency_ms, prev_hash, entry_hash FROM audit_logs
+         ORDER BY id DESC
+         LIMIT 30`
+      ),
+    ]);
+
+  return {
+    hospitalReturns: hospitalReturns.rows,
+    civilReturns: civilReturns.rows,
+    birthRecords: birthRecords.rows,
+    deathRecords: deathRecords.rows,
+    nprPeople: nprPeople.rows,
+    nhipMembers: nhipMembers.rows,
+    nhipQueue: nhipQueue.rows,
+    auditLogs: auditLogs.rows,
+  };
+} catch (err) {
+  reply.code(500);
+  return {
+    error: err instanceof Error ? err.message : "Failed to load Step 2 state",
+  };
+}
+});
+
+app.post<{ Body: CreateReturnBody }>(
+  "/api/v1/step2/hospital/create-return",
+  { schema: { body: createReturnBodySchema } },
+  async (req, reply) => {
+    const { eventType, eventDate, sex } = req.body;
+    const isBirth = eventType === "BIRTH";
+    // Only the person the event is matched on is stored: the mother for a birth,
+    // the deceased for a death. The form pre-fills a mother either way.
+    const motherUin = isBirth ? req.body.motherUin?.trim() || null : null;
+    const subjectUin = isBirth ? null : req.body.subjectUin?.trim() || null;
+
+    if (isBirth && !motherUin) {
+      reply.code(400);
+      return { error: "motherUin is required for a birth" };
+    }
+    if (!isBirth && !subjectUin) {
+      reply.code(400);
+      return { error: "subjectUin is required for a death" };
+    }
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Grand_Turk" });
+    if (!isCalendarDate(eventDate) || eventDate > today) {
+      reply.code(400);
+      return { error: "eventDate must be a valid YYYY-MM-DD date that is not in the future" };
+    }
+
+    const idRes = await agencyPools.hospital.query<{ id: string }>(
+      "SELECT nextval(pg_get_serial_sequence('vital_event_returns', 'id')) AS id"
+    );
+    const id = idRes.rows[0]!.id;
+    const returnNo = `HOSP-${isBirth ? "BR" : "DR"}-${today.slice(0, 4)}-${id.padStart(4, "0")}`;
+
+    const created = await agencyPools.hospital.query(
+      `INSERT INTO vital_event_returns (
+        id, hospital_return_no, event_type, subject_uin, mother_uin, event_date, sex
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+      RETURNING hospital_return_no, status`,
+      [id, returnNo, eventType, subjectUin, motherUin, eventDate, sex ?? "U"]
+    );
+    reply.code(201);
+    return { hospitalReturnNo: created.rows[0].hospital_return_no, eventType, status: created.rows[0].status };
+  }
+);
+
+app.post<{ Body: { hospitalReturnNo?: string } }>(
+"/api/v1/step2/hospital/send-return",
+async (req, reply) => {
+  const hospitalReturnNo = req.body?.hospitalReturnNo?.trim();
+  if (!hospitalReturnNo) {
+    reply.code(400);
+    return { error: "hospitalReturnNo is required" };
+  }
+
+  const hRes = await agencyPools.hospital.query(
+    `SELECT * FROM vital_event_returns WHERE hospital_return_no = $1`,
+    [hospitalReturnNo]
+  );
+  const ret = hRes.rows[0];
+  if (!ret) {
+    reply.code(404);
+    return { error: `Hospital return ${hospitalReturnNo} not found` };
+  }
+
+  const requestId = `REQ-STEP2-${Date.now()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  let match: Record<string, unknown> = { status: "NOT_APPLICABLE" };
+
+  if (ret.event_type === "BIRTH") {
+    const mRes = await agencyPools.nprNid.query(
+      `SELECT uin, full_name, life_status FROM persons WHERE uin = $1`,
+      [ret.mother_uin]
+    );
+    match = mRes.rows[0]
+      ? { matched: true, role: "MOTHER", person: mRes.rows[0] }
+      : { matched: false, role: "MOTHER", uin: ret.mother_uin };
+  } else if (ret.event_type === "DEATH") {
+    const pRes = await agencyPools.nprNid.query(
+      `SELECT uin, full_name, date_of_birth, life_status FROM persons WHERE uin = $1`,
+      [ret.subject_uin]
+    );
+    match = pRes.rows[0]
+      ? { matched: true, role: "DECEASED", person: pRes.rows[0] }
+      : { matched: false, role: "DECEASED", uin: ret.subject_uin };
+  }
+
+  // A committed return already has a certificate, so it must not be staged again.
+  const stagedRes = await agencyPools.civilRegistry.query(
+    `INSERT INTO staged_vital_returns (
+      request_id, source_system, hospital_return_no, event_type,
+      subject_uin, mother_uin, father_uin, event_date, sex,
+      verification_status, civil_status
+    ) VALUES ($1,'HOSPITAL_HMS',$2,$3,$4,$5,$6,$7,$8,'VERIFIED_MATCH','PENDING_APPROVAL')
+    ON CONFLICT (hospital_return_no) DO UPDATE SET
+      request_id = EXCLUDED.request_id,
+      verification_status = EXCLUDED.verification_status
+    WHERE staged_vital_returns.civil_status <> 'COMMITTED'`,
+    [
+      requestId,
+      ret.hospital_return_no,
+      ret.event_type,
+      ret.subject_uin,
+      ret.mother_uin,
+      ret.father_uin,
+      ret.event_date,
+      ret.sex,
+    ]
+  );
+  if (stagedRes.rowCount === 0) {
+    reply.code(409);
+    return { error: `Hospital return ${hospitalReturnNo} is already committed by the Civil Registry` };
+  }
+
+  await agencyPools.hospital.query(
+    `UPDATE vital_event_returns
+     SET status = 'SENT_TO_EXCHANGE', exchanged_request_id = $1
+     WHERE hospital_return_no = $2 AND status <> 'COMMITTED'`,
+    [requestId, ret.hospital_return_no]
+  );
+
+  await appendAuditLog({
+    actorRole: "HOSPITAL_CLERK",
+    actorId: "HMS-PORTAL-01",
+    sourceSystem: "HOSPITAL_HMS",
+    targetSystem: "CIV_REG",
+    action: "STAGE_VITAL_RETURN",
+    requestId,
+    uinOrRef: ret.subject_uin ?? ret.mother_uin ?? ret.hospital_return_no,
+    outcome: "SUCCESS",
+    details: { hospitalReturnNo: ret.hospital_return_no, eventType: ret.event_type, match },
+  });
+
+  return { requestId, hospitalReturnNo: ret.hospital_return_no, eventType: ret.event_type, match };
+}
+);
+
+app.post<{ Body: { requestId?: string; childFullName?: string } }>(
+"/api/v1/step2/civil/approve",
+async (req, reply) => {
+  const requestId = req.body?.requestId?.trim();
+  if (!requestId) {
+    reply.code(400);
+    return { error: "requestId is required" };
+  }
+
+  // Locks the staged return until everything below has succeeded, so a double click
+  // waits and is then refused. The other databases can't join this transaction;
+  // their writes are repeatable, so a failed approval can be retried.
+  return inTransaction(agencyPools.civilRegistry, async (civil) => {
+    const sRes = await civil.query(
+      `SELECT * FROM staged_vital_returns WHERE request_id = $1 FOR UPDATE`,
+      [requestId]
+    );
+    const staged = sRes.rows[0];
+    if (!staged) {
+      reply.code(404);
+      return { error: `Staged return ${requestId} not found` };
+    }
+    if (staged.civil_status === "COMMITTED") {
+      reply.code(409);
+      return { error: `Staged return ${requestId} is already committed (certificate ${staged.certificate_no})` };
+    }
+
+    const certNo = `CERT-2026-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    let generatedUin: string | null = null;
+    let eventType: string = staged.event_type;
+
+    if (staged.event_type === "BIRTH") {
+      // Keyed by the hospital return, which keeps its number when it is re-sent under a
+      // new request ID, so one birth can never be given two UINs.
+      const allocation = await allocateUin(agencyPools.nprNid, {
+        idempotencyKey: `CIVIL_REGISTRY:BIRTH:${staged.hospital_return_no}`,
+        entryPoint: "CIVIL_REGISTRY",
+        agencyRecordRef: staged.hospital_return_no,
+        fullName: req.body?.childFullName ?? null,
+        dateOfBirth: staged.event_date,
+        sex: staged.sex,
+        motherUin: staged.mother_uin,
+        fatherUin: staged.father_uin,
+      });
+      generatedUin = allocation.uin;
+      const birthRegNo = `BR-2026-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+
+      await civil.query(
+        `INSERT INTO birth_records (
+          birth_reg_no, certificate_no, child_uin, mother_uin, father_uin,
+          date_of_birth, sex, place_of_birth, status
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,'TCI General Hospital','REGISTERED')`,
+        [
+          birthRegNo,
+          certNo,
+          generatedUin,
+          staged.mother_uin,
+          staged.father_uin,
+          staged.event_date,
+          staged.sex ?? "U",
+        ]
+      );
+
+      await agencyPools.nprNid.query(
+        `INSERT INTO vital_events (
+          event_id, event_type, uin, event_date, certificate_no, source_system, nhip_synced
+        ) VALUES ($1,'BIRTH_REGISTERED',$2,$3,$4,'CIV_REG',false)
+        ON CONFLICT (event_id) DO UPDATE SET certificate_no = EXCLUDED.certificate_no`,
+        [`EVT-${staged.hospital_return_no}`, generatedUin, staged.event_date, certNo]
+      );
+    } else if (staged.event_type === "DEATH") {
+      const deathRegNo = `DR-2026-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+      generatedUin = staged.subject_uin;
+
+      await civil.query(
+        `INSERT INTO death_records (
+          death_reg_no, certificate_no, deceased_uin, date_of_death, place_of_death, status
+        ) VALUES ($1,$2,$3,$4,'TCI General Hospital','REGISTERED')`,
+        [deathRegNo, certNo, staged.subject_uin, staged.event_date]
+      );
+
+      await agencyPools.nprNid.query(
+        `UPDATE persons
+         SET life_status = 'DECEASED', date_of_death = $1, updated_at = NOW()
+         WHERE uin = $2`,
+        [staged.event_date, staged.subject_uin]
+      );
+
+      await agencyPools.nprNid.query(
+        `INSERT INTO vital_events (
+          event_id, event_type, uin, event_date, certificate_no, source_system, nhip_synced
+        ) VALUES ($1,'DEATH_REGISTERED',$2,$3,$4,'CIV_REG',false)
+        ON CONFLICT (event_id) DO UPDATE SET certificate_no = EXCLUDED.certificate_no`,
+        [`EVT-${staged.hospital_return_no}`, staged.subject_uin, staged.event_date, certNo]
+      );
+    }
+
+    await civil.query(
+      `UPDATE staged_vital_returns
+       SET civil_status = 'COMMITTED', certificate_no = $1, committed_at = NOW()
+       WHERE request_id = $2`,
+      [certNo, requestId]
+    );
+
+    await agencyPools.hospital.query(
+      `UPDATE vital_event_returns
+       SET status = 'COMMITTED'
+       WHERE hospital_return_no = $1`,
+      [staged.hospital_return_no]
+    );
+
+    await appendAuditLog({
+      actorRole: "CIVIL_REGISTRAR",
+      actorId: "CR-OFFICER-01",
+      sourceSystem: "CIV_REG",
+      targetSystem: "NPR",
+      action: "APPROVE_AND_COMMIT_VITAL_EVENT",
+      requestId,
+      uinOrRef: generatedUin ?? certNo,
+      outcome: "SUCCESS",
+      details: { hospitalReturnNo: staged.hospital_return_no, eventType, certificateNo: certNo, uin: generatedUin },
+    });
+
+    return { requestId, certificateNo: certNo, uin: generatedUin, eventType };
+  });
+}
+);
+
+app.post("/api/v1/step2/nhip/sync", async (_req, reply) => {
+try {
+  const pendingEvents = await agencyPools.nprNid.query(
+    `SELECT ve.event_id, ve.event_type, ve.uin, ve.event_date, ve.certificate_no,
+            p.full_name, p.date_of_birth, p.date_of_death, p.sex, p.life_status
+     FROM vital_events ve
+     LEFT JOIN persons p ON p.uin = ve.uin
+     WHERE ve.nhip_synced = false
+     ORDER BY ve.id ASC`
+  );
+
+  let queuedCount = 0;
+  let enrolledCount = 0;
+
+  for (const ev of pendingEvents.rows) {
+    if (ev.event_type === "DEATH_REGISTERED") {
+      await agencyPools.nhip.query(
+        `UPDATE members
+         SET coverage_status = 'BILLING_HOLD',
+             hold_reason = 'PENDING_DEATH_VERIFICATION',
+             date_of_death = COALESCE($1, date_of_death),
+             last_npr_sync_at = NOW(),
+             updated_at = NOW()
+         WHERE uin = $2`,
+        [ev.date_of_death ?? ev.event_date, ev.uin]
+      );
+
+      await agencyPools.nhip.query(
+        `INSERT INTO event_review_queue (
+          event_id, uin, event_type, payload, review_status
+        ) VALUES ($1,$2,$3,$4::jsonb,'PENDING_REVIEW')`,
+        [ev.event_id, ev.uin, ev.event_type, JSON.stringify(ev)]
+      );
+      queuedCount += 1;
+    } else if (ev.event_type === "BIRTH_REGISTERED") {
+      const memberNo = `NHIP-${Math.floor(100000 + Math.random() * 900000)}`;
+      await agencyPools.nhip.query(
+        `INSERT INTO members (
+          member_no, uin, full_name, date_of_birth, coverage_status, hold_reason, last_npr_sync_at
+        ) VALUES ($1,$2,$3,$4,'ACTIVE',NULL,NOW())
+        ON CONFLICT (uin) DO UPDATE SET
+          last_npr_sync_at = NOW(),
+          updated_at = NOW()`,
+        [memberNo, ev.uin, ev.full_name ?? `Member ${ev.uin}`, ev.date_of_birth ?? ev.event_date]
+      );
+      enrolledCount += 1;
+    }
+
+    await agencyPools.nprNid.query(
+      `UPDATE vital_events SET nhip_synced = true WHERE event_id = $1`,
+      [ev.event_id]
+    );
+  }
+
+  const syncReqId = `SYNC-STEP2-${Date.now()}`;
+  await appendAuditLog({
+    actorRole: "NHIP_SYNC_WORKER",
+    actorId: "NHIP-SYNC-01",
+    sourceSystem: "NPR",
+    targetSystem: "NHIP",
+    action: "SYNC_NPR_VITAL_EVENTS",
+    requestId: syncReqId,
+    uinOrRef: null,
+    outcome: "SUCCESS",
+    details: { syncedEvents: pendingEvents.rows.length, queuedForReview: queuedCount, enrolledBirths: enrolledCount },
+  });
+
+  return {
+    syncedEvents: pendingEvents.rows.length,
+    queuedForReview: queuedCount,
+    enrolledBirths: enrolledCount,
+  };
+} catch (err) {
+  reply.code(500);
+  return {
+    error: err instanceof Error ? err.message : "Failed to sync NPR events to NHIP",
+  };
+}
+});
+
+app.post<{ Body: { queueId?: number; decision?: "APPROVE" | "REJECT" } }>(
+"/api/v1/step2/nhip/review",
+async (req, reply) => {
+  const queueId = Number(req.body?.queueId);
+  const decision = req.body?.decision;
+  if (!queueId || (decision !== "APPROVE" && decision !== "REJECT")) {
+    reply.code(400);
+    return { error: "queueId and decision (APPROVE or REJECT) are required" };
+  }
+
+  const qRes = await agencyPools.nhip.query(
+    `SELECT * FROM event_review_queue WHERE id = $1`,
+    [queueId]
+  );
+  const item = qRes.rows[0];
+  if (!item) {
+    reply.code(404);
+    return { error: `Queue item ${queueId} not found` };
+  }
+
+  if (decision === "APPROVE") {
+    await agencyPools.nhip.query(
+      `UPDATE members
+       SET coverage_status = 'TERMINATED',
+           hold_reason = 'DECEASED_VERIFIED',
+           updated_at = NOW()
+       WHERE uin = $1`,
+      [item.uin]
+    );
+    await agencyPools.nhip.query(
+      `UPDATE event_review_queue
+       SET review_status = 'APPROVED', reviewed_by = 'NHIP-ADJUDICATOR-01', reviewed_at = NOW()
+       WHERE id = $1`,
+      [queueId]
+    );
+  } else {
+    await agencyPools.nhip.query(
+      `UPDATE members
+       SET coverage_status = 'ACTIVE',
+           hold_reason = NULL,
+           updated_at = NOW()
+       WHERE uin = $1`,
+      [item.uin]
+    );
+    await agencyPools.nhip.query(
+      `UPDATE event_review_queue
+       SET review_status = 'REJECTED', reviewed_by = 'NHIP-ADJUDICATOR-01', reviewed_at = NOW()
+       WHERE id = $1`,
+      [queueId]
+    );
+  }
+
+  await appendAuditLog({
+    actorRole: "NHIP_ADJUDICATOR",
+    actorId: "NHIP-ADJUDICATOR-01",
+    sourceSystem: "NHIP",
+    targetSystem: "NHIP",
+    action: decision === "APPROVE" ? "TERMINATE_COVERAGE_DEATH" : "RESTORE_COVERAGE_REJECT_DEATH",
+    requestId: item.event_id,
+    uinOrRef: item.uin,
+    outcome: "SUCCESS",
+    details: { queueId, decision },
+  });
+
+  return { queueId, uin: item.uin, decision };
+}
+);
+
+app.get("/step2", async (_req, reply) => {
+reply.type("text/html; charset=utf-8");
+return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Island Exchange — Step 2 Prototype</title>
+<style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
+h1 { margin: 0 0 6px; font-size: 22px; }
+.sub { color: #475569; margin-bottom: 20px; font-size: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; }
+.card h2 { margin: 0 0 12px; font-size: 16px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #f1f5f9; }
+button { background: #0f172a; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+button.secondary { background: #475569; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.badge { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #e2e8f0; font-size: 11px; }
+#banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: #e0f2fe; color: #0369a1; display: none; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Island Exchange — Step 2 Prototype</h1>
+<div class="sub">Hospital HMS → Island Exchange → Civil Registry → NPR → NHIP</div>
+<div id="banner"></div>
+<div class="grid">
+<div class="card">
+  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" type="date" value="2026-12-15" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
+  <div id="hospital-box">Loading...</div>
+</div>
+<div class="card">
+  <h2>2. Civil Registry Staged Returns</h2>
+  <div id="civil-box">Loading...</div>
+</div>
+<div class="card">
+  <h2>3. Committed Birth &amp; Death Certificates</h2>
+  <div id="certs-box">Loading...</div>
+</div>
+<div class="card">
+  <h2>4. NPR Population Registry</h2>
+  <div id="npr-box">Loading...</div>
+</div>
+<div class="card">
+  <h2>5. NHIP Members &amp; Review Queue</h2>
+  <div style="margin-bottom:10px;"><button onclick="syncNhip()">Sync NPR Events to NHIP</button></div>
+  <div id="nhip-box">Loading...</div>
+  <h3 style="margin:14px 0 8px;font-size:14px;">Death Review Queue</h3>
+  <div id="queue-box">Loading...</div>
+</div>
+<div class="card">
+  <h2>6. Island Exchange Audit Log (Hash-Chained)</h2>
+  <div id="audit-box">Loading...</div>
+</div>
+</div>
+<script>
+function showBanner(msg) {
+  const el = document.getElementById("banner");
+  el.textContent = msg;
+  el.style.display = "block";
+}
+async function api(url, body) {
+  const res = await fetch(url, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+async function sendReturn(hospitalReturnNo) {
+  try {
+    const out = await api("/api/v1/step2/hospital/send-return", { hospitalReturnNo });
+    showBanner("Sent " + hospitalReturnNo + " (" + out.requestId + ")");
+    await loadState();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
+async function approveCivil(requestId) {
+  try {
+    const out = await api("/api/v1/step2/civil/approve", { requestId });
+    showBanner("Committed " + requestId + " → Cert " + out.certificateNo + (out.uin ? " (" + out.uin + ")" : ""));
+    await loadState();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
+async function syncNhip() {
+  try {
+    const out = await api("/api/v1/step2/nhip/sync", {});
+    showBanner("Synced " + out.syncedEvents + " event(s), queued " + out.queuedForReview + " for review, enrolled " + out.enrolledBirths);
+    await loadState();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
+async function reviewQueue(queueId, decision) {
+  try {
+    await api("/api/v1/step2/nhip/review", { queueId, decision });
+    showBanner("Queue #" + queueId + " marked " + decision);
+    await loadState();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
+async function loadState() {
+  try {
+    const s = await api("/api/v1/step2/state");
+    document.getElementById("hospital-box").innerHTML = "<table><tr><th>Return</th><th>Type</th><th>Subject/Mother</th><th>Status</th><th>Action</th></tr>" +
+      (s.hospitalReturns || []).map(function(r) { var sent = r.status === "SENT_TO_EXCHANGE" || r.status === "COMMITTED"; return "<tr><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td>" + (r.subject_uin || r.mother_uin || "-") + "</td><td><span class='badge'>" + r.status + "</span></td><td><button " + (sent ? "disabled " : "") + "onclick='sendReturn(" + JSON.stringify(r.hospital_return_no) + ")'>" + (sent ? "Sent" : "Send via Exchange") + "</button></td></tr>"; }).join("") + "</table>";
+
+    document.getElementById("civil-box").innerHTML = "<table><tr><th>Request</th><th>Return</th><th>Type</th><th>Status</th><th>Action</th></tr>" +
+      (s.civilReturns || []).map(function(r) { return "<tr><td>" + r.request_id + "</td><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td><span class='badge'>" + r.civil_status + "</span></td><td><button " + (r.civil_status === "COMMITTED" ? "disabled " : "") + "onclick='approveCivil(" + JSON.stringify(r.request_id) + ")'>Approve &amp; Commit</button></td></tr>"; }).join("") + "</table>";
+
+    document.getElementById("certs-box").innerHTML = "<table><tr><th>Kind</th><th>Cert No</th><th>UIN</th><th>Date</th></tr>" +
+      [...(s.birthRecords || []).map(b => "<tr><td>BIRTH</td><td>" + b.certificate_no + "</td><td>" + b.child_uin + "</td><td>" + String(b.date_of_birth).slice(0,10) + "</td></tr>"),
+       ...(s.deathRecords || []).map(d => "<tr><td>DEATH</td><td>" + d.certificate_no + "</td><td>" + d.deceased_uin + "</td><td>" + String(d.date_of_death).slice(0,10) + "</td></tr>")].join("") + "</table>";
+
+    document.getElementById("npr-box").innerHTML = "<table><tr><th>UIN</th><th>Name</th><th>Life Status</th></tr>" +
+      (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + p.full_name + "</td><td><span class='badge'>" + p.life_status + "</span></td></tr>").join("") + "</table>";
+
+    document.getElementById("nhip-box").innerHTML = "<table><tr><th>Member</th><th>UIN</th><th>Coverage</th><th>Hold</th></tr>" +
+      (s.nhipMembers || []).map(m => "<tr><td>" + m.member_no + "</td><td>" + m.uin + "</td><td><span class='badge'>" + m.coverage_status + "</span></td><td>" + (m.hold_reason || "-") + "</td></tr>").join("") + "</table>";
+
+    document.getElementById("queue-box").innerHTML = "<table><tr><th>ID</th><th>UIN</th><th>Status</th><th>Action</th></tr>" +
+      (s.nhipQueue || []).map(function(q) { return "<tr><td>#" + q.id + "</td><td>" + q.uin + "</td><td><span class='badge'>" + q.review_status + "</span></td><td>" + (q.review_status === "PENDING_REVIEW" ? "<button onclick='reviewQueue(" + q.id + ",\\"APPROVE\\")'>Approve</button> <button class='secondary' onclick='reviewQueue(" + q.id + ",\\"REJECT\\")'>Reject</button>" : "-") + "</td></tr>"; }).join("") + "</table>";
+
+    document.getElementById("audit-box").innerHTML = "<table><tr><th>Flow</th><th>Action</th><th>Ref</th><th>Hash Prefix</th></tr>" +
+      (s.auditLogs || []).map(function(a) {
+        var src = a.source_system || a.consumer_agency_code || (a.consumer_agency_id ? String(a.consumer_agency_id).slice(0, 8) : "-");
+        var dst = a.target_system || a.provider_agency_code || (a.provider_agency_id ? String(a.provider_agency_id).slice(0, 8) : "-");
+        var act = a.action || a.purpose_code || "-";
+        var ref = a.uin_or_ref || a.request_id || "-";
+        return "<tr><td>" + src + " &rarr; " + dst + "</td><td>" + act + "</td><td>" + ref + "</td><td><code>" + String(a.entry_hash || "").slice(0, 12) + "</code></td></tr>";
+      }).join("") + "</table>";
+      (s.auditLogs || []).map(a => "<tr><td>" + a.source_system + " → " + a.target_system + "</td><td>" + a.action + "</td><td>" + (a.uin_or_ref || a.request_id) + "</td><td><code>" + String(a.entry_hash).slice(0,12) + "</code></td></tr>").join("") + "</table>";
+  } catch (e) {
+    showBanner("State load error: " + e.message);
+  }
+}
+loadState();
+async function createReturn() {
+try {
+const payload = {
+  eventType: document.getElementById("nr-type").value,
+  motherUin: document.getElementById("nr-mother").value,
+  subjectUin: document.getElementById("nr-subject").value || null,
+  eventDate: document.getElementById("nr-date").value,
+  sex: document.getElementById("nr-sex").value
+};
+const res = await fetch("/api/v1/step2/hospital/create-return", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(payload)
+});
+const data = await res.json();
+if (!res.ok) throw new Error(data.error || "Create return failed");
+if (typeof refresh === "function") await refresh();
+else location.reload();
+} catch (e) {
+showBanner("Create return error: " + e.message);
+}
+}
+
+</script>
+</body>
+</html>`;
+});
+}

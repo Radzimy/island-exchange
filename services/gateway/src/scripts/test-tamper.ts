@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { type AuditRow, GENESIS_HASH, computeEntryHash, verifyAuditRows } from "../audit.js";
+import { type AuditRow, GENESIS_HASH, LEGACY_AUDIT_ROWS, computeEntryHash, verifyAuditRows } from "../audit.js";
 
 interface Tamper {
   name: string;
@@ -159,7 +159,7 @@ function runTampers(label: string, rows: readonly AuditRow[], index: number): vo
 console.log("Synthetic chain (in memory, no database)\n");
 const synthetic = buildSyntheticChain(8);
 check("untampered synthetic chain verifies", () => {
-  assert.deepEqual(verifyAuditRows(synthetic), { ok: true, rowCount: synthetic.length });
+  assert.deepEqual(verifyAuditRows(synthetic), { ok: true, rowCount: synthetic.length, legacyRowCount: 0 });
 });
 for (const index of [0, 3, synthetic.length - 1]) runTampers(`row ${index + 1}`, synthetic, index);
 check("known limit: deleting the last row is NOT detectable by the chain alone", () => {
@@ -192,6 +192,9 @@ if (!process.env.DATABASE_URL) {
       });
       if (live.ok) {
         runTampers(`live row ${Math.floor(rows.length / 2) + 1}`, rows, Math.floor(rows.length / 2));
+        rows.forEach((row, index) => {
+          if (LEGACY_AUDIT_ROWS.has(row.id)) runTampers(`legacy row id=${row.id}`, rows, index);
+        });
         const after = await pool.query<AuditRow>(
           `SELECT id, request_id, occurred_at, consumer_agency_id, provider_agency_id, service_id,
                   purpose_code, http_status, latency_ms, prev_hash, entry_hash
