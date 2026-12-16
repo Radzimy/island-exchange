@@ -2,15 +2,23 @@ import crypto from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { createAgencyPools } from "../agencyPools.js";
 import { pool } from "../db.js";
-import { appendAuditLog as appendToAuditChain } from "../audit.js";
+import { appendAuditLog } from "../services/agencyAudit.js";
 import {
   allocateUin,
   ENTRY_POINTS,
   isCalendarDate,
+  todayInTci,
   UinAllocationError,
   type EntryPoint,
 } from "../services/uinAllocator.js";
 import { inTransaction } from "../transaction.js";
+import { AgencyError } from "../services/agencyCommon.js";
+import { grantStatusAtBirth, nameChild, type ChildName } from "../services/births.js";
+import { text } from "./agencySchemas.js";
+import { immigrationRoutes } from "./immigration.js";
+import { islanderStatusRoutes } from "./islanderStatus.js";
+import { nibRoutes } from "./nib.js";
+import { nidRoutes } from "./nid.js";
 
 interface AllocateUinBody {
   idempotency_key: string;
@@ -26,6 +34,7 @@ interface AllocateUinBody {
     abis_search_ref?: string | null;
     matched_uin?: string | null;
   } | null;
+  duplicate_review?: { reviewed_by: string; not_duplicate_of: string[] } | null;
 }
 
 const nullableText = { type: ["string", "null"], maxLength: 200 };
@@ -50,12 +59,21 @@ const allocateUinBodySchema = {
         matched_uin: nullableText,
       },
     },
+    duplicate_review: {
+      type: ["object", "null"],
+      required: ["reviewed_by", "not_duplicate_of"],
+      properties: {
+        reviewed_by: { type: "string", minLength: 1, maxLength: 200 },
+        not_duplicate_of: { type: "array", maxItems: 100, items: { type: "string", maxLength: 200 } },
+      },
+    },
   },
 };
 
 interface CreateReturnBody {
   eventType: "BIRTH" | "DEATH";
   motherUin?: string | null;
+  fatherUin?: string | null;
   subjectUin?: string | null;
   eventDate: string;
   sex?: "M" | "F" | "U";
@@ -67,57 +85,12 @@ const createReturnBodySchema = {
   properties: {
     eventType: { type: "string", enum: ["BIRTH", "DEATH"] },
     motherUin: nullableText,
+    fatherUin: nullableText,
     subjectUin: nullableText,
     eventDate: { type: "string" },
     sex: { type: "string", enum: ["M", "F", "U"] },
   },
 };
-
-function agencyUuid(name: string): string {
-const hex = crypto.createHash("sha256").update(name).digest("hex");
-return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
- * Records a step2 action on the shared audit hash chain. The audit request_id is
- * derived from the action and its request, so each action on a request gets its
- * own entry, and a retry of an action already recorded is a no-op.
- */
-async function appendAuditLog(params: {
-  sourceSystem: string;
-  targetSystem: string;
-  action: string;
-  requestId: string;
-  outcome: string;
-  // Context the audit_logs table has no columns for; not persisted.
-  actorRole?: string;
-  actorId?: string;
-  uinOrRef?: string | null;
-  details?: Record<string, unknown>;
-}): Promise<void> {
-  const startedAt = Date.now();
-  const outcome = params.outcome.toUpperCase();
-  const requestId = agencyUuid(`${params.action}:${params.requestId}`);
-
-  const existing = await pool.query("SELECT 1 FROM audit_logs WHERE request_id = $1", [requestId]);
-  if (existing.rows.length > 0) return;
-
-  try {
-    await appendToAuditChain(pool, {
-      requestId,
-      occurredAt: new Date(),
-      consumerId: agencyUuid(params.sourceSystem),
-      providerId: agencyUuid(params.targetSystem),
-      serviceId: agencyUuid(`${params.sourceSystem}:${params.targetSystem}:${params.action}`),
-      purposeCode: params.action.slice(0, 64) || "STEP2_EXCHANGE",
-      httpStatus: outcome.includes("FAIL") || outcome.includes("ERROR") ? 500 : 200,
-      latencyMs: Math.max(1, Date.now() - startedAt),
-    });
-  } catch (err) {
-    // A concurrent retry recorded the same action first.
-    if ((err as { code?: string }).code !== "23505") throw err;
-  }
-}
 
 export async function step2Routes(app: FastifyInstance) {
   const baseUrl = process.env.DATABASE_URL || String((pool as { options?: { connectionString?: string } }).options?.connectionString || "postgresql://postgres:postgres@127.0.0.1:5432/postgres");
@@ -125,10 +98,16 @@ export async function step2Routes(app: FastifyInstance) {
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof UinAllocationError) {
-      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+      return reply.code(err.statusCode).send({ error: err.message, code: err.code, candidates: err.candidates });
     }
+    if (err instanceof AgencyError) return reply.code(err.statusCode).send({ error: err.message });
     throw err;
   });
+
+  await app.register(immigrationRoutes, { agencyPools });
+  await app.register(islanderStatusRoutes, { agencyPools });
+  await app.register(nidRoutes, { agencyPools });
+  await app.register(nibRoutes, { agencyPools });
 
   app.post<{ Body: AllocateUinBody }>(
     "/api/v1/uin/allocate",
@@ -150,6 +129,12 @@ export async function step2Routes(app: FastifyInstance) {
               performed: dedup.performed,
               abisSearchRef: dedup.abis_search_ref ?? null,
               matchedUin: dedup.matched_uin ?? null,
+            }
+          : null,
+        duplicateReview: body.duplicate_review
+          ? {
+              reviewedBy: body.duplicate_review.reviewed_by,
+              notDuplicateOf: body.duplicate_review.not_duplicate_of,
             }
           : null,
       });
@@ -254,9 +239,10 @@ app.post<{ Body: CreateReturnBody }>(
   async (req, reply) => {
     const { eventType, eventDate, sex } = req.body;
     const isBirth = eventType === "BIRTH";
-    // Only the person the event is matched on is stored: the mother for a birth,
-    // the deceased for a death. The form pre-fills a mother either way.
+    // A birth stores the parents and a death stores the deceased. The form pre-fills
+    // a mother either way.
     const motherUin = isBirth ? req.body.motherUin?.trim() || null : null;
+    const fatherUin = isBirth ? req.body.fatherUin?.trim() || null : null;
     const subjectUin = isBirth ? null : req.body.subjectUin?.trim() || null;
 
     if (isBirth && !motherUin) {
@@ -267,10 +253,17 @@ app.post<{ Body: CreateReturnBody }>(
       reply.code(400);
       return { error: "subjectUin is required for a death" };
     }
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Grand_Turk" });
+    const today = todayInTci();
     if (!isCalendarDate(eventDate) || eventDate > today) {
       reply.code(400);
       return { error: "eventDate must be a valid YYYY-MM-DD date that is not in the future" };
+    }
+    if (fatherUin) {
+      const father = await agencyPools.nprNid.query("SELECT 1 FROM persons WHERE uin = $1", [fatherUin]);
+      if (father.rows.length === 0) {
+        reply.code(404);
+        return { error: `Father ${fatherUin} is not in the population registry` };
+      }
     }
 
     const idRes = await agencyPools.hospital.query<{ id: string }>(
@@ -281,10 +274,10 @@ app.post<{ Body: CreateReturnBody }>(
 
     const created = await agencyPools.hospital.query(
       `INSERT INTO vital_event_returns (
-        id, hospital_return_no, event_type, subject_uin, mother_uin, event_date, sex
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+        id, hospital_return_no, event_type, subject_uin, mother_uin, father_uin, event_date, sex
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
       RETURNING hospital_return_no, status`,
-      [id, returnNo, eventType, subjectUin, motherUin, eventDate, sex ?? "U"]
+      [id, returnNo, eventType, subjectUin, motherUin, fatherUin, eventDate, sex ?? "U"]
     );
     reply.code(201);
     return { hospitalReturnNo: created.rows[0].hospital_return_no, eventType, status: created.rows[0].status };
@@ -410,6 +403,7 @@ async (req, reply) => {
 
     const certNo = `CERT-2026-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
     let generatedUin: string | null = null;
+    let islander = false;
     let eventType: string = staged.event_type;
 
     if (staged.event_type === "BIRTH") {
@@ -451,6 +445,13 @@ async (req, reply) => {
         ON CONFLICT (event_id) DO UPDATE SET certificate_no = EXCLUDED.certificate_no`,
         [`EVT-${staged.hospital_return_no}`, generatedUin, staged.event_date, certNo]
       );
+
+      islander = await grantStatusAtBirth(agencyPools, {
+        child_uin: generatedUin,
+        mother_uin: staged.mother_uin,
+        father_uin: staged.father_uin,
+        date_of_birth: staged.event_date,
+      });
     } else if (staged.event_type === "DEATH") {
       const deathRegNo = `DR-2026-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
       generatedUin = staged.subject_uin;
@@ -504,9 +505,23 @@ async (req, reply) => {
       details: { hospitalReturnNo: staged.hospital_return_no, eventType, certificateNo: certNo, uin: generatedUin },
     });
 
-    return { requestId, certificateNo: certNo, uin: generatedUin, eventType };
+    return { requestId, certificateNo: certNo, uin: generatedUin, eventType, islander };
   });
 }
+);
+
+app.post<{ Params: { certificateNo: string }; Body: ChildName }>(
+  "/api/v1/civil/births/:certificateNo/name",
+  {
+    schema: {
+      body: {
+        type: "object",
+        required: ["firstName", "surname", "officerId"],
+        properties: { firstName: text, middleName: nullableText, surname: text, officerId: text },
+      },
+    },
+  },
+  async (req) => nameChild(agencyPools, req.params.certificateNo, req.body)
 );
 
 app.post("/api/v1/step2/nhip/sync", async (_req, reply) => {
@@ -687,7 +702,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 <div id="banner"></div>
 <div class="grid">
 <div class="card">
-  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" type="date" value="2026-12-15" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
+  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-father" placeholder="Father UIN (if known)" style="width:150px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" type="date" value="2026-12-15" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
   <div id="hospital-box">Loading...</div>
 </div>
 <div class="card">
@@ -696,6 +711,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 </div>
 <div class="card">
   <h2>3. Committed Birth &amp; Death Certificates</h2>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><input id="cn-cert" placeholder="Birth cert no." style="width:130px" /><input id="cn-first" placeholder="First name" style="width:100px" /><input id="cn-middle" placeholder="Middle name" style="width:100px" /><input id="cn-surname" placeholder="Surname" style="width:100px" /><input id="cn-officer" placeholder="Officer ID" style="width:90px" /><button onclick="nameChild()">Register child's name</button></div>
   <div id="certs-box">Loading...</div>
 </div>
 <div class="card">
@@ -740,9 +756,28 @@ async function sendReturn(hospitalReturnNo) {
 async function approveCivil(requestId) {
   try {
     const out = await api("/api/v1/step2/civil/approve", { requestId });
-    showBanner("Committed " + requestId + " → Cert " + out.certificateNo + (out.uin ? " (" + out.uin + ")" : ""));
+    showBanner("Committed " + requestId + " → Cert " + out.certificateNo + (out.uin ? " (" + out.uin + ")" : "") + (out.islander ? ", an Islander by birth" : ""));
     await loadState();
   } catch (e) { showBanner("Error: " + e.message); }
+}
+async function nameChild() {
+  const value = (id) => document.getElementById(id).value.trim();
+  try {
+    const out = await api("/api/v1/civil/births/" + encodeURIComponent(value("cn-cert")) + "/name", {
+      firstName: value("cn-first"), middleName: value("cn-middle"), surname: value("cn-surname"), officerId: value("cn-officer"),
+    });
+    showBanner("Named " + out.uin +
+      (out.islanderCardNo ? ". Islander Status card " + out.islanderCardNo : "") +
+      (out.nidCardNo ? ", NID card " + out.nidCardNo + ", NIB member " + out.nibMemberNo : "") +
+      (out.islanderCardNo && !out.nidCardNo ? ". Aged 12 or over: enrol at the NID for biometrics" : ""));
+    await loadState();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
+// Names are typed in by staff, so they must not be read as HTML.
+function escapeHtml(s) {
+  const el = document.createElement("span");
+  el.textContent = s;
+  return el.innerHTML;
 }
 async function syncNhip() {
   try {
@@ -772,7 +807,7 @@ async function loadState() {
        ...(s.deathRecords || []).map(d => "<tr><td>DEATH</td><td>" + d.certificate_no + "</td><td>" + d.deceased_uin + "</td><td>" + String(d.date_of_death).slice(0,10) + "</td></tr>")].join("") + "</table>";
 
     document.getElementById("npr-box").innerHTML = "<table><tr><th>UIN</th><th>Name</th><th>Life Status</th></tr>" +
-      (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + p.full_name + "</td><td><span class='badge'>" + p.life_status + "</span></td></tr>").join("") + "</table>";
+      (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + escapeHtml(p.full_name) + "</td><td><span class='badge'>" + p.life_status + "</span></td></tr>").join("") + "</table>";
 
     document.getElementById("nhip-box").innerHTML = "<table><tr><th>Member</th><th>UIN</th><th>Coverage</th><th>Hold</th></tr>" +
       (s.nhipMembers || []).map(m => "<tr><td>" + m.member_no + "</td><td>" + m.uin + "</td><td><span class='badge'>" + m.coverage_status + "</span></td><td>" + (m.hold_reason || "-") + "</td></tr>").join("") + "</table>";
@@ -799,6 +834,7 @@ try {
 const payload = {
   eventType: document.getElementById("nr-type").value,
   motherUin: document.getElementById("nr-mother").value,
+  fatherUin: document.getElementById("nr-father").value || null,
   subjectUin: document.getElementById("nr-subject").value || null,
   eventDate: document.getElementById("nr-date").value,
   sex: document.getElementById("nr-sex").value

@@ -19,6 +19,10 @@ export function createAgencyPools(baseDatabaseUrl: string) {
     hospital: createAgencyPool(baseDatabaseUrl, "db_hospital_hms"),
     civilRegistry: createAgencyPool(baseDatabaseUrl, "db_civil_registry"),
     nprNid: createAgencyPool(baseDatabaseUrl, "db_npr_nid"),
+    immigration: createAgencyPool(baseDatabaseUrl, "db_immigration"),
+    islanderStatus: createAgencyPool(baseDatabaseUrl, "db_islander_status"),
+    nid: createAgencyPool(baseDatabaseUrl, "db_nid"),
+    nib: createAgencyPool(baseDatabaseUrl, "db_nib"),
     nhip: createAgencyPool(baseDatabaseUrl, "db_nhip"),
   };
 }

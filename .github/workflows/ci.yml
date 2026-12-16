@@ -111,6 +111,11 @@ jobs:
       - name: Run e2e tests
         run: npm run test:e2e
 
+      - name: Run agency tests
+        env:
+          ALLOW_TEST_DATA: "1"
+        run: npm run test:agencies
+
       - name: Verify audit hash chain
         run: npm run verify:audit
 

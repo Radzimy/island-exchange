@@ -4,10 +4,17 @@
 - **Workspace:** `/Users/radzi/Projects/island-exchange/services/gateway` (Fastify + TypeScript + PostgreSQL, run via `tsx watch` / `npm run typecheck`).
 - **Domain:** Turks and Caicos Islands (TCI) Island Exchange / National Population Registry (NPR) / Step 2 prototype connecting Hospital HMS, Civil Registry, NPR, and NHIP, plus centralized Unique Identification Number (UIN) issuance across three person-creation entry points:
   1. **Civil Registry** (`CIVIL_REGISTRY`): Newborns (`DEFERRED_INFANT` biometric status until later NID enrollment).
-  2. **Islander Status** (`ISLANDER_STATUS`): Foreign-born applicants granted Islander Status (requires 1:N ABIS biometric deduplication check).
-  3. **Immigration** (`IMMIGRATION`): Foreigners granted work/residence permits (requires 1:N ABIS biometric deduplication check to catch returning workers years later and link to their existing lifelong UIN).
+  2. **Islander Status** (`ISLANDER_STATUS`): Foreign-born applicants granted Islander Status (requires 1:N ABIS biometric deduplication check from age 12).
+  3. **Immigration** (`IMMIGRATION`): Foreigners granted work/residence permits (requires 1:N ABIS biometric deduplication check from age 12 to catch returning workers years later and link to their existing lifelong UIN).
+- **Registry duplicate check:** children under 12 have no biometrics, so the allocator compares their date of birth, name and parents' UINs with everyone in the registry. From age 12, after an ABIS search finds nothing, it compares them with people who have no ABIS result on record. An officer must resolve any possible duplicate (`matched_uin` or `duplicate_review`).
+- **Agency requirements:** Immigration, Islander Status, NIB and NID are described in `docs/agency-databases.md` (repository root), with open questions. Read it before working on any of them.
 
 ## What Has Already Been Done
+- Added `npm run test:agencies` (`src/scripts/test-agencies.ts`), also run by CI. It creates made-up people, so only run it against a disposable database, with `ALLOW_TEST_DATA=1`.
+- Children of Islanders become Islanders when their birth is approved, and get their Islander Status card, NID card and NIB membership once named (`src/services/births.ts`).
+- Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql` and `008_nib.sql`.
+- Built Islander Status (birth, descent and family Grant applications, approval, cards, revoking or giving up status) in `src/services/islanderStatus.ts`, with a page at `/islander-status`. Needs `db/migrations/006_islander_status.sql`, after `005`.
+- Built Immigration (applications, approval, renewal, expiry, withdrawal) in `src/services/immigration.ts`, with NPR updates in `src/services/nprResidency.ts` and a page at `/immigration`. Needs `db/migrations/005_immigration.sql`.
 - Fixed `/step2` audit log table rendering in `src/routes/step2.ts` to read `consumer_agency_id`, `provider_agency_id`, and `purpose_code` instead of `undefined` fields.
 - Updated UIN format direction from `UIN-TCI-` / 6-digit `UIN-XXXXXX` toward non-sequential 12-digit UINs (`UIN-XXXXXXXXXXXX` with 11 random digits + 1 Verhoeff check digit) and migrated `UIN-TCI-` strings in code and PostgreSQL rows.
 - Added Hospital HMS **+ New Return** UI/endpoint work and button disabling logic for sent/committed returns in `src/routes/step2.ts`.
