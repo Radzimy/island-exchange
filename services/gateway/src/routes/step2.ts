@@ -14,6 +14,7 @@ import {
 import { inTransaction } from "../transaction.js";
 import { AgencyError } from "../services/agencyCommon.js";
 import { grantStatusAtBirth, nameChild, type ChildName } from "../services/births.js";
+import { scheduleDailyUpdates } from "../services/dailyUpdates.js";
 import { text } from "./agencySchemas.js";
 import { immigrationRoutes } from "./immigration.js";
 import { islanderStatusRoutes } from "./islanderStatus.js";
@@ -108,6 +109,7 @@ export async function step2Routes(app: FastifyInstance) {
   await app.register(islanderStatusRoutes, { agencyPools });
   await app.register(nidRoutes, { agencyPools });
   await app.register(nibRoutes, { agencyPools });
+  scheduleDailyUpdates(app, agencyPools);
 
   app.post<{ Body: AllocateUinBody }>(
     "/api/v1/uin/allocate",

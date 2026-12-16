@@ -1,13 +1,14 @@
-// End-to-end tests for UIN allocation, Immigration, Islander Status, births, NID and
-// NIB, run against a live gateway. They create made-up people and briefly rename
-// tables to simulate failures, so they only run where ALLOW_TEST_DATA=1 says that
-// the database is disposable. Each run uses its own names, so it can be repeated.
+// End-to-end tests for UIN allocation, Immigration, Islander Status, births, NID, NIB
+// and the daily updates, run against a live gateway. They create made-up people and
+// briefly rename tables to simulate failures, so they only run where ALLOW_TEST_DATA=1
+// says that the database is disposable. Each run uses its own names, so it can be repeated.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { createAgencyPools } from "../agencyPools.js";
 import { verifyAuditChain } from "../audit.js";
 import { pool } from "../db.js";
+import { dailyRunner, dailySteps, type DailyLog } from "../services/dailyUpdates.js";
 import { addYears, todayInTci } from "../services/uinAllocator.js";
 
 if (process.env.ALLOW_TEST_DATA !== "1") {
@@ -164,6 +165,14 @@ const applyForGrant = (permitNo: string) => post("islander-status/grants", { per
 const endStatus = (cardNo: string, ending: "REVOKED" | "RENOUNCED") =>
   post(`islander-status/cards/${cardNo}/end`, { ending, officerId: "ISL-TEST", reason: "Test" });
 
+/** Moves a permit's dates back so that its last day was yesterday. */
+const makeOverdue = ({ permitNo }: Permit) =>
+  pools.immigration.query("UPDATE permits SET valid_from = $2, valid_until = $3 WHERE permit_no = $1", [
+    permitNo,
+    inYears(-1),
+    inDays(-1),
+  ]);
+
 const withdraw = (permitNo: string) => post(`immigration/permits/${permitNo}/withdraw`, { reason: "Test" });
 
 async function birth(parents: { motherUin: string; fatherUin?: string }, eventDate: string = today) {
@@ -193,6 +202,12 @@ const joinNib = (nidCardNo: string, dateOfBirth: string) =>
 
 const nidCard = async (cardNo: string) => (await rows(pools.nid, "SELECT * FROM nid_cards WHERE card_no = $1", cardNo))[0];
 const nibMember = async (uin: string) => (await rows(pools.nib, "SELECT * FROM nib_members WHERE uin = $1", uin))[0];
+
+function recordingLog() {
+  const errors: string[] = [];
+  const log: DailyLog = { info: () => {}, error: (_details, message) => errors.push(message) };
+  return { log, errors };
+}
 
 // --- Tests ------------------------------------------------------------------
 
@@ -301,11 +316,7 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
     "a permit lasts through its final day, then expires with the family's": async () => {
       const lastDay = await permit(newPerson(ADULT), { validUntil: today });
       const { worker, child } = await workerWithFamily();
-      await pools.immigration.query("UPDATE permits SET valid_from = $2, valid_until = $3 WHERE permit_no = $1", [
-        worker.permitNo,
-        inYears(-1),
-        inDays(-1),
-      ]);
+      await makeOverdue(worker);
       const { expired } = await ok(post("immigration/permits/expire-due"));
       assert.ok(expired.includes(worker.permitNo));
       assert.deepEqual(await permitStatuses(worker.uin), ["EXPIRED"]);
@@ -533,6 +544,53 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
       assert.equal((await nidCard(cardNo)).status, "CANCELLED");
       assert.equal((await nibMember(worker.uin)).status, "INACTIVE");
       assert.deepEqual((await ok(post("nib/refresh"))).updated, []);
+    },
+  },
+
+  "Daily updates": {
+    "one run expires a permit, closes the NID card and makes the NIB member inactive": async () => {
+      const worker = await permit(newPerson(ADULT));
+      const { cardNo } = await ok(enrol(worker, biometrics()));
+      await ok(joinNib(cardNo, ADULT));
+      await makeOverdue(worker);
+
+      await dailyRunner(dailySteps(pools), recordingLog().log)();
+      assert.deepEqual(await permitStatuses(worker.uin), ["EXPIRED"]);
+      assert.equal((await nidCard(cardNo)).status, "CANCELLED");
+      assert.equal((await nibMember(worker.uin)).status, "INACTIVE");
+    },
+
+    "each step runs once a day, and a failed one is retried without stopping the others": async () => {
+      const ran: string[] = [];
+      let day = "2026-01-01";
+      let broken = true;
+      const { log, errors } = recordingLog();
+      const runDue = dailyRunner(
+        [
+          {
+            name: "first",
+            run: async () => {
+              ran.push("first");
+              if (broken) throw new Error("offline");
+              return [];
+            },
+          },
+          { name: "second", run: async () => (ran.push("second"), []) },
+        ],
+        log,
+        () => day,
+      );
+      await runDue();
+      assert.deepEqual(ran.splice(0), ["first", "second"]);
+      assert.equal(errors.length, 1);
+      broken = false;
+      await runDue();
+      assert.deepEqual(ran.splice(0), ["first"]);
+      await runDue();
+      assert.deepEqual(ran, []);
+      day = "2026-01-02";
+      await runDue();
+      assert.deepEqual(ran, ["first", "second"]);
     },
   },
 

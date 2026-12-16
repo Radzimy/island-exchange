@@ -130,8 +130,8 @@ Chosen by engineering and not confirmed by the project owner:
   applications. Those that end by expiry can be renewed after the sponsor's renewal.
 - A person can hold different kinds of permit at once, but only one active permit of
   each kind.
-- Cancelling expired permits is started by hand (a button or
-  `POST /api/v1/immigration/permits/expire-due`). It needs a daily schedule in real use.
+- Expired permits are cancelled automatically every day (see "Daily updates"), or at once
+  with a button or `POST /api/v1/immigration/permits/expire-due`.
 
 ## Assumptions in the Islander Status build
 
@@ -183,4 +183,16 @@ Also not confirmed by the project owner:
 - The NIB needs a valid NID card and the matching date of birth to register someone.
 - NIB members who die or lose the right to stay become inactive, not deleted, and become
   active again if they regain it.
-- Both refresh actions are started by hand and need a daily schedule in real use.
+- Both refresh actions run automatically every day (see "Daily updates"), or at once with
+  a button.
+
+## Daily updates
+
+The gateway expires permits, then refreshes NID cards, then NIB members
+(`src/services/dailyUpdates.ts`):
+
+- It does this when it starts, which catches up on any days it was off, and then within
+  five minutes of each midnight, TCI time.
+- If a step fails, it is logged and tried again every five minutes. The other steps still
+  run.
+- The results are in the gateway log, and each record changed is in the audit log.

@@ -10,6 +10,7 @@
 - **Agency requirements:** Immigration, Islander Status, NIB and NID are described in `docs/agency-databases.md` (repository root), with open questions. Read it before working on any of them.
 
 ## What Has Already Been Done
+- Permits expire, and NID cards and NIB members are refreshed, automatically when the gateway starts and after each midnight in the TCI (`src/services/dailyUpdates.ts`, started from `src/routes/step2.ts`).
 - Added `npm run test:agencies` (`src/scripts/test-agencies.ts`), also run by CI. It creates made-up people, so only run it against a disposable database, with `ALLOW_TEST_DATA=1`.
 - Children of Islanders become Islanders when their birth is approved, and get their Islander Status card, NID card and NIB membership once named (`src/services/births.ts`).
 - Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql` and `008_nib.sql`.
