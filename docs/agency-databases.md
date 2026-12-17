@@ -101,7 +101,7 @@ person's data is verified against the NPR; if that succeeds, an NID is produced.
 - **NIB registration is built:** page at `/nib`, routes under `/api/v1/nib`, table
   `nib_members` in `db/migrations/008_nib.sql`. Contributions and benefits are not built.
   An older draft table in the development database, `nib_insured_persons`, is not used.
-- **Islander Status at birth is built:** approving a birth on `/step2` makes the child an
+- **Islander Status at birth is built:** approving a birth on `/npr` makes the child an
   Islander if a parent is one. Registering the child's name there issues the Islander
   Status card, the NID card and the NIB membership.
 - NID and NIB read the NPR when a card is checked, so a death or the end of a permit or
