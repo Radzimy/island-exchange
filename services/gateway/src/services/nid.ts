@@ -4,25 +4,18 @@ import type { AgencyPools } from "../agencyPools.js";
 import { inTransaction } from "../transaction.js";
 import { appendAuditLog } from "./agencyAudit.js";
 import { AgencyError, clean, required } from "./agencyCommon.js";
-import { ineligibility, readNprPersons, requireResident, type NprPerson } from "./nprPerson.js";
-import { addYears, BIOMETRIC_MIN_AGE, ensureUinTables, todayInTci } from "./uinAllocator.js";
+import { ineligibility, readNprPersons, requireResident, type NprPerson, type Resident } from "./nprPerson.js";
+import { addYears, BIOMETRIC_MIN_AGE, todayInTci } from "./uinAllocator.js";
 
 export const DIGITAL_ID_MIN_AGE = 14;
 const CARD_YEARS = 10;
 
 export interface Enrolment {
   uin: string;
-  /** What the person presents, checked against the NPR. */
-  firstName: string;
-  surname: string;
-  dateOfBirth: string;
   officerId: string;
-  /** References to the captures; needed once, from age 12. */
-  faceRef?: string | null;
+  /** Needed once, from age 12: a JPEG of the face in base64, and a reference to the fingerprint scan. */
+  photo?: string | null;
   fingerprintRef?: string | null;
-  abisSearchRef?: string | null;
-  /** The UIN the ABIS search found, if any. */
-  abisMatchedUin?: string | null;
   /** Needed when the person's current card is still valid: lost, damaged, details changed. */
   replaceReason?: string | null;
 }
@@ -45,18 +38,47 @@ function hasReachedAge(dateOfBirth: string, age: number): boolean {
   return addYears(dateOfBirth, age) <= todayInTci();
 }
 
-const sameText = (a: string, b: string | null) =>
-  b !== null && a.trim().replace(/\s+/g, " ").toLowerCase() === b.trim().replace(/\s+/g, " ").toLowerCase();
-
-function requireMatchingDetails(input: Enrolment, person: NprPerson): void {
-  const different = [
-    sameText(input.firstName, person.first_name) ? null : "first name",
-    sameText(input.surname, person.surname) ? null : "surname",
-    input.dateOfBirth === person.date_of_birth ? null : "date of birth",
-  ].filter(Boolean);
-  if (different.length > 0) {
-    throw new AgencyError(409, `The ${different.join(", ")} given for ${input.uin} does not match the NPR`);
+/** Someone the NPR knows by name and who may hold a card; the name is printed on it. */
+async function requireCardHolder(pools: AgencyPools, uin: string): Promise<Resident> {
+  const person = await requireResident(pools, uin);
+  if (!person.first_name || !person.surname) {
+    throw new AgencyError(409, `${uin} has no first name and surname in the NPR yet`);
   }
+  return person;
+}
+
+type Biometrics = "NEEDED" | "ON_FILE" | "NOT_NEEDED";
+
+/** Face and fingerprints are taken once, from age 12. */
+function biometricsFor(person: NprPerson, holder: HolderRow | undefined): Biometrics {
+  if (holder?.biometrics_taken_at) return "ON_FILE";
+  return hasReachedAge(person.date_of_birth, BIOMETRIC_MIN_AGE) ? "NEEDED" : "NOT_NEEDED";
+}
+
+/** The person's details from the NPR, and what is needed to issue their card. */
+export async function findPerson(pools: AgencyPools, uinInput: string) {
+  const uin = required(uinInput, "uin");
+  const person = await requireCardHolder(pools, uin);
+  const holder = (await pools.nid.query<HolderRow>("SELECT * FROM nid_holders WHERE uin = $1", [uin])).rows[0];
+  const card = (
+    await pools.nid.query<CardRow>("SELECT * FROM nid_cards WHERE uin = $1 AND status = 'ACTIVE' AND valid_until >= $2", [
+      uin,
+      todayInTci(),
+    ])
+  ).rows[0];
+  await audit("NID_PERSON_LOOKUP", uin, uin);
+  return {
+    uin,
+    firstName: person.first_name,
+    surname: person.surname,
+    dateOfBirth: person.date_of_birth,
+    sex: person.sex,
+    citizenship: person.citizenship,
+    residencyBasis: person.residency_basis,
+    biometrics: biometricsFor(person, holder),
+    cardValidUntil: cardExpiry(person),
+    currentCard: card ? { cardNo: card.card_no, validUntil: card.valid_until } : null,
+  };
 }
 
 /** The card ends with the permit, after 10 years, or at 12 when biometrics are due, whichever is first. */
@@ -69,28 +91,29 @@ function cardExpiry(person: NprPerson): string {
   return limits.sort()[0]!;
 }
 
-/** Stores the biometric references, and tells the NPR that ABIS can now find this person. */
-async function recordBiometrics(pools: AgencyPools, client: PoolClient, input: Enrolment): Promise<void> {
-  const faceRef = clean(input.faceRef);
+function readJpeg(base64: string): Buffer {
+  const jpeg = Buffer.from(base64, "base64");
+  const isJpeg = jpeg.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
+  if (!isJpeg) throw new AgencyError(400, "photo must be a JPEG in base64");
+  return jpeg;
+}
+
+/**
+ * Stores the photo and a reference to the fingerprints. They are not searched in ABIS, so the NPR is not told
+ * that ABIS can find this person: the duplicate check keeps comparing their details.
+ */
+async function recordBiometrics(client: PoolClient, input: Enrolment): Promise<void> {
+  const photo = clean(input.photo);
   const fingerprintRef = clean(input.fingerprintRef);
-  const abisSearchRef = clean(input.abisSearchRef);
-  if (!faceRef || !fingerprintRef || !abisSearchRef) {
-    throw new AgencyError(
-      400,
-      `From age ${BIOMETRIC_MIN_AGE}, faceRef, fingerprintRef and abisSearchRef are required`,
-    );
+  if (!photo || !fingerprintRef) {
+    throw new AgencyError(400, `From age ${BIOMETRIC_MIN_AGE}, photo and fingerprintRef are required`);
   }
+  const jpeg = readJpeg(photo);
   await client.query(
-    `UPDATE nid_holders
-        SET face_ref = $2, fingerprint_ref = $3, abis_search_ref = $4, biometrics_taken_at = NOW()
-      WHERE uin = $1`,
-    [input.uin, faceRef, fingerprintRef, abisSearchRef],
+    "UPDATE nid_holders SET face_ref = $2, fingerprint_ref = $3, biometrics_taken_at = NOW() WHERE uin = $1",
+    [input.uin, `FACE-${randomUUID()}`, fingerprintRef],
   );
-  await ensureUinTables(pools.nprNid);
-  await pools.nprNid.query(
-    "INSERT INTO person_biometrics (uin, abis_search_ref) VALUES ($1,$2) ON CONFLICT (uin) DO NOTHING",
-    [input.uin, abisSearchRef],
-  );
+  await client.query("INSERT INTO nid_photos (uin, jpeg) VALUES ($1,$2)", [input.uin, jpeg]);
 }
 
 async function issueDigitalIdTo(client: PoolClient, uin: string): Promise<string> {
@@ -111,18 +134,13 @@ async function endCard(client: PoolClient, cardNo: string, status: CardRow["stat
 }
 
 /**
- * Checks a person against the NPR and issues their card: a first card, a renewal or a
+ * Issues a card with the person's details from the NPR: a first card, a renewal or a
  * replacement. Biometrics are taken once, from age 12. From 14 they also get a digital ID.
  */
 export async function enrol(pools: AgencyPools, request: Enrolment) {
   const officerId = required(request.officerId, "officerId");
   const input = { ...request, uin: required(request.uin, "uin") };
-  const person = await requireResident(pools, input.uin);
-  requireMatchingDetails(input, person);
-  const matchedUin = clean(input.abisMatchedUin);
-  if (matchedUin && matchedUin !== input.uin) {
-    throw new AgencyError(409, `These biometrics belong to ${matchedUin}, not ${input.uin}; no card can be issued`);
-  }
+  const person = await requireCardHolder(pools, input.uin);
 
   return inTransaction(pools.nid, async (client) => {
     await client.query("INSERT INTO nid_holders (uin) VALUES ($1) ON CONFLICT (uin) DO NOTHING", [input.uin]);
@@ -146,9 +164,7 @@ export async function enrol(pools: AgencyPools, request: Enrolment) {
       await endCard(client, current.card_no, "REPLACED", reason);
     }
 
-    if (!holder.biometrics_taken_at && hasReachedAge(person.date_of_birth, BIOMETRIC_MIN_AGE)) {
-      await recordBiometrics(pools, client, input);
-    }
+    if (biometricsFor(person, holder) === "NEEDED") await recordBiometrics(client, input);
     const digitalId =
       holder.digital_id ??
       (hasReachedAge(person.date_of_birth, DIGITAL_ID_MIN_AGE) ? await issueDigitalIdTo(client, input.uin) : null);
@@ -199,9 +215,6 @@ export async function issueCardToNamedChild(pools: AgencyPools, uin: string, off
 
   const card = await enrol(pools, {
     uin,
-    firstName: person.first_name ?? "",
-    surname: person.surname ?? "",
-    dateOfBirth: person.date_of_birth,
     officerId,
     replaceReason: "Details changed when the child's name was registered",
   });
@@ -271,9 +284,22 @@ export async function refreshCards(pools: AgencyPools): Promise<{ closed: string
   return { closed };
 }
 
+/** The holder's photo, to print on the card. Every view is in the audit log. */
+export async function cardPhoto(pools: AgencyPools, cardNo: string): Promise<Buffer> {
+  const res = await pools.nid.query<{ uin: string; jpeg: Buffer }>(
+    "SELECT uin, jpeg FROM nid_cards JOIN nid_photos USING (uin) WHERE card_no = $1",
+    [cardNo],
+  );
+  const photo = res.rows[0];
+  if (!photo) throw new AgencyError(404, `There is no photo for card ${cardNo}`);
+  await audit("NID_PHOTO_VIEWED", cardNo, photo.uin);
+  return photo.jpeg;
+}
+
 export async function nidState(pools: AgencyPools) {
   const cards = await pools.nid.query(
-    `SELECT c.*, h.biometrics_taken_at IS NOT NULL AS has_biometrics, h.digital_id
+    `SELECT c.*, h.biometrics_taken_at IS NOT NULL AS has_biometrics, h.digital_id,
+            EXISTS (SELECT 1 FROM nid_photos p WHERE p.uin = c.uin) AS has_photo
        FROM nid_cards c JOIN nid_holders h USING (uin)
       ORDER BY c.id DESC LIMIT 100`,
   );

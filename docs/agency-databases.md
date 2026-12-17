@@ -69,8 +69,12 @@ are an Islander or which permit they hold.
 ## 4. NID
 
 TCI Islanders and long-term residents (permit holders) need an NID card. Short-term
-visitors do not. At enrolment the
-person's data is verified against the NPR; if that succeeds, an NID is produced.
+visitors do not.
+
+At the RISD screen the officer enters the person's UIN and searches the NPR. If the person
+is found, their first name, surname and date of birth are filled in. The face and
+fingerprints are then captured, if the person is old enough, and the card is printed and
+issued.
 
 - **From age 12:** face and fingerprint biometrics are captured.
 - **From age 14:** the person is also given a digital ID.
@@ -87,6 +91,11 @@ person's data is verified against the NPR; if that succeeds, an NID is produced.
   people who have no biometrics on file, such as those first registered as children.
   This also catches TCI-born Islanders, whose status should link to the UIN they
   received at birth.
+- **2026-12-17, NID enrolment:** the officer enters only the UIN, and the details come
+  from the NPR. No ABIS search is made at the NID for now. Immigration and Islander Status
+  still need one.
+- **2026-12-18, photos:** the photo taken at enrolment is saved in the NID database
+  (`nid_photos`) and printed on the card. Fingerprints stay simulated for now.
 
 ## Current state
 
@@ -97,7 +106,7 @@ person's data is verified against the NPR; if that succeeds, an NID is produced.
   `/api/v1/islander-status`, tables in `db/migrations/006_islander_status.sql`. Grants
   are stored in `residency_events` too.
 - **NID is built:** page at `/nid`, routes under `/api/v1/nid`, tables in a database of
-  its own, `db_nid` (`db/migrations/007_nid.sql`).
+  its own, `db_nid` (`db/migrations/007_nid.sql`, `009_nid_without_abis.sql` and `010_nid_photos.sql`).
 - **NIB registration is built:** page at `/nib`, routes under `/api/v1/nib`, table
   `nib_members` in `db/migrations/008_nib.sql`. Contributions and benefits are not built.
   An older draft table in the development database, `nib_insured_persons`, is not used.
@@ -169,17 +178,24 @@ Also not confirmed by the project owner:
 
 Also not confirmed by the project owner:
 
-- At enrolment the first name, surname and date of birth given must match the NPR.
+- The officer compares the details on screen with the person in front of them; the system
+  no longer asks for them to be typed in. Every search is in the audit log.
+- Someone without a first name and surname in the NPR, such as a newborn who has not been
+  named, cannot get a card yet.
 - A card lasts 10 years, or until the permit ends if sooner. A child's card ends on their
   12th birthday at the latest, when biometrics are due.
 - A renewed permit does not extend a card already issued; the person gets a new card.
-- Biometrics are taken once. Only references to them are stored, not the images. A card
-  is refused if the ABIS search finds someone else. The ABIS search itself is not
-  connected: staff enter its reference and result.
+- Biometrics are taken once, so a replacement card shows the same photo. Children under 12
+  have no photo.
+- The photo comes from the computer's camera or a file. No fingerprint scanner or card
+  printer is connected: the scan is simulated and only a reference is stored, and the card
+  prints through the browser.
+- Each time a card's photo is opened, it is recorded in the audit log.
 - The digital ID is a number that stays the same when a card is replaced. It is issued
   with the card from age 14, or by a button for a holder who has turned 14.
-- NID enrolment is recorded in the NPR (`person_biometrics`), so the duplicate check knows
-  the person can be found by ABIS.
+- Because the NID's captures are not searched in ABIS, they are no longer recorded in the
+  NPR's `person_biometrics`. The duplicate check therefore keeps comparing the details of
+  people whose only biometrics are the NID's.
 - The NIB needs a valid NID card and the matching date of birth to register someone.
 - NIB members who die or lose the right to stay become inactive, not deleted, and become
   active again if they regain it.

@@ -190,12 +190,11 @@ async function birth(parents: { motherUin: string; fatherUin?: string }, eventDa
 const nameChild = (certificateNo: string, firstName: string) =>
   post(`civil/births/${certificateNo}/name`, { firstName, surname: `Person-${RUN}`, officerId: "CR-TEST" });
 
-const biometrics = () => ({ faceRef: unique("FACE"), fingerprintRef: unique("FP"), abisSearchRef: unique("ABIS") });
+const jpeg = (content: string) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from(content)]);
+const biometrics = () => ({ photo: jpeg(unique("FACE")).toString("base64"), fingerprintRef: unique("FP") });
 
-const enrol = (holder: { uin: string; who: Person }, details: object = {}) => {
-  const { firstName, surname, dateOfBirth } = holder.who;
-  return post("nid/cards", { uin: holder.uin, firstName, surname, dateOfBirth, officerId: "NID-TEST", ...details });
-};
+const enrol = (holder: { uin: string }, details: object = {}) =>
+  post("nid/cards", { uin: holder.uin, officerId: "NID-TEST", ...details });
 
 const joinNib = (nidCardNo: string, dateOfBirth: string) =>
   post("nib/members", { nidCardNo, dateOfBirth, officerId: "NIB-TEST" });
@@ -446,8 +445,7 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
       const who = newPerson(today);
       const named = await ok(nameChild(child.certificateNo, who.firstName));
       assert.deepEqual([named.islanderCardNo, named.nidCardNo, named.nibMemberNo], [null, null, null]);
-      const holder = { uin: child.uin, who };
-      await refused(enrol(holder), 409, /No Islander Status or permit/);
+      await refused(enrol(child), 409, /No Islander Status or permit/);
 
       const { applicationNo } = await ok(
         submitPermit(who, {
@@ -457,7 +455,7 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
         }),
       );
       assert.equal((await ok(approvePermit(applicationNo, {}))).uin, child.uin);
-      await ok(enrol(holder));
+      await ok(enrol(child));
     },
 
     "what counts is the parent's status on the day of birth": async () => {
@@ -479,25 +477,73 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
       assert.ok(named.islanderCardNo);
       assert.equal(named.nidCardNo, null);
       assert.equal(named.nibMemberNo, null);
-      await ok(enrol({ uin: child.uin, who }, biometrics()));
+      await ok(enrol(child, biometrics()));
     },
   },
 
   NID: {
-    "a card needs details that match the NPR, and biometrics from age 12": async () => {
+    "a UIN finds the person's details in the NPR, and says what a card needs": async () => {
       const adult = await islander();
-      await refused(enrol(adult, { ...biometrics(), surname: "Wrong" }), 409, /surname .*does not match the NPR/);
-      await refused(enrol(adult), 400, /faceRef, fingerprintRef and abisSearchRef are required/);
-      const other = await islander();
-      await refused(enrol(adult, { ...biometrics(), abisMatchedUin: other.uin }), 409, /belong to/);
-      await refused(enrol({ uin: "UIN-NONE", who: adult.who }), 404, /Not in the population registry/);
+      const found = await ok(post("nid/lookup", { uin: ` ${adult.uin} ` }));
+      assert.deepEqual(found, {
+        uin: adult.uin,
+        firstName: adult.who.firstName,
+        surname: adult.who.surname,
+        dateOfBirth: ADULT,
+        sex: adult.who.sex,
+        citizenship: "Turks and Caicos Islands",
+        residencyBasis: "ISLANDER",
+        biometrics: "NEEDED",
+        cardValidUntil: inYears(10),
+        currentCard: null,
+      });
+      const { cardNo, validUntil } = await ok(enrol(adult, biometrics()));
+      const again = await ok(post("nid/lookup", { uin: adult.uin }));
+      assert.equal(again.biometrics, "ON_FILE");
+      assert.deepEqual(again.currentCard, { cardNo, validUntil });
+
+      const child = await islander("DESCENT", newPerson(CHILD));
+      assert.equal((await ok(post("nid/lookup", { uin: child.uin }))).biometrics, "NOT_NEEDED");
+
+      await refused(post("nid/lookup", { uin: "UIN-NONE" }), 404, /Not in the population registry/);
+      const former = await permit(newPerson(ADULT));
+      await ok(withdraw(former.permitNo));
+      await refused(post("nid/lookup", { uin: former.uin }), 409, /No Islander Status or permit/);
+      const unnamed = await birth({ motherUin: adult.uin });
+      await refused(post("nid/lookup", { uin: unnamed.uin }), 409, /no first name and surname/);
+      await refused(enrol(unnamed), 409, /no first name and surname/);
+    },
+
+    "a card carries the NPR's details, and needs a photo and fingerprints once from age 12": async () => {
+      const adult = await islander();
+      await refused(enrol(adult), 400, /photo and fingerprintRef are required/);
+      await refused(enrol(adult, { ...biometrics(), fingerprintRef: " " }), 400, /photo and fingerprintRef are required/);
+      await refused(enrol(adult, { ...biometrics(), photo: btoa("<html>") }), 400, /must be a JPEG/);
+      await refused(enrol({ uin: "UIN-NONE" }), 404, /Not in the population registry/);
 
       const card = await ok(enrol(adult, biometrics()));
       assert.equal(card.validUntil, inYears(10));
+      const printed = await nidCard(card.cardNo);
+      assert.equal(printed.full_name, (await person(adult.uin)).full_name);
+      assert.equal(printed.date_of_birth, ADULT);
       await refused(enrol(adult), 409, /give a reason to replace it/);
       const replacement = await ok(enrol(adult, { replaceReason: "Lost" }));
       assert.equal((await nidCard(card.cardNo)).status, "REPLACED");
       assert.equal(replacement.digitalId, card.digitalId);
+    },
+
+    "the photo is saved once and shown on every card the person gets": async () => {
+      const photoOf = (cardNo: string) => fetch(`${BASE_URL}/api/v1/nid/cards/${cardNo}/photo`);
+      const adult = await islander();
+      const first = await ok(enrol(adult, { photo: jpeg("first").toString("base64"), fingerprintRef: unique("FP") }));
+      const second = await ok(enrol(adult, { ...biometrics(), replaceReason: "Lost" }));
+      for (const { cardNo } of [first, second]) {
+        const res = await photoOf(cardNo);
+        assert.equal(res.headers.get("content-type"), "image/jpeg");
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), jpeg("first"));
+      }
+      const child = await ok(enrol(await islander("DESCENT", newPerson(CHILD))));
+      assert.equal((await photoOf(child.cardNo)).status, 404);
     },
 
     "a card ends with the permit, or at 12; a digital ID is issued from 14": async () => {
