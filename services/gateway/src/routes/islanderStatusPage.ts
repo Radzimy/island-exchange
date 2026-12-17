@@ -20,7 +20,7 @@ export const islanderStatusPage = agencyPage({
     <label>Middle name<input name="middleName" /></label>
     <label>Surname<input name="surname" required /></label>
     <label>Sex<select name="sex"><option>F</option><option>M</option><option>U</option></select></label>
-    <label>Date of birth<input name="dateOfBirth" type="date" required /></label>
+    <label>Date of birth<input name="dateOfBirth" data-date required /></label>
     <label>Address<input name="address" required /></label>
     <label>Mother's UIN (if known)<input name="motherUin" /></label>
     <label>Father's UIN (if known)<input name="fatherUin" /></label>

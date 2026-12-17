@@ -8,7 +8,7 @@ export const nibPage = agencyPage({
   <h2>Register a member</h2>
   <form id="member-form">
     <label>NID card no.<input name="nidCardNo" required /></label>
-    <label>Date of birth<input name="dateOfBirth" type="date" required /></label>
+    <label>Date of birth<input name="dateOfBirth" data-date required /></label>
     <label>Officer ID<input name="officerId" required /></label>
     <button>Verify and register</button>
   </form>

@@ -10,7 +10,7 @@ export const nidPage = agencyPage({
     <label>UIN<input name="uin" required /></label>
     <label>First name<input name="firstName" required /></label>
     <label>Surname<input name="surname" required /></label>
-    <label>Date of birth<input name="dateOfBirth" type="date" required /></label>
+    <label>Date of birth<input name="dateOfBirth" data-date required /></label>
     <label>Face capture reference<input name="faceRef" placeholder="From age 12" /></label>
     <label>Fingerprint capture reference<input name="fingerprintRef" placeholder="From age 12" /></label>
     <label>ABIS search reference<input name="abisSearchRef" placeholder="From age 12" /></label>
