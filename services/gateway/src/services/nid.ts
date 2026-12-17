@@ -4,6 +4,7 @@ import type { AgencyPools } from "../agencyPools.js";
 import { inTransaction } from "../transaction.js";
 import { appendAuditLog } from "./agencyAudit.js";
 import { AgencyError, clean, required } from "./agencyCommon.js";
+import type { MemberAgency } from "./memberIdentity.js";
 import { ineligibility, readNprPersons, requireResident, type NprPerson, type Resident } from "./nprPerson.js";
 import { addYears, BIOMETRIC_MIN_AGE, todayInTci } from "./uinAllocator.js";
 
@@ -55,18 +56,26 @@ function biometricsFor(person: NprPerson, holder: HolderRow | undefined): Biomet
   return hasReachedAge(person.date_of_birth, BIOMETRIC_MIN_AGE) ? "NEEDED" : "NOT_NEEDED";
 }
 
+/** The card a person can use today, or null. */
+export async function validCard(pools: AgencyPools, uin: string) {
+  const res = await pools.nid.query<{ cardNo: string; validUntil: string; hasPhoto: boolean }>(
+    `SELECT card_no AS "cardNo", valid_until AS "validUntil",
+            EXISTS (SELECT 1 FROM nid_photos p WHERE p.uin = c.uin) AS "hasPhoto"
+       FROM nid_cards c
+      WHERE uin = $1 AND status = 'ACTIVE' AND valid_until >= $2`,
+    [uin, todayInTci()],
+  );
+  return res.rows[0] ?? null;
+}
+
 /** The person's details from the NPR, and what is needed to issue their card. */
 export async function findPerson(pools: AgencyPools, uinInput: string) {
   const uin = required(uinInput, "uin");
   const person = await requireCardHolder(pools, uin);
   const holder = (await pools.nid.query<HolderRow>("SELECT * FROM nid_holders WHERE uin = $1", [uin])).rows[0];
-  const card = (
-    await pools.nid.query<CardRow>("SELECT * FROM nid_cards WHERE uin = $1 AND status = 'ACTIVE' AND valid_until >= $2", [
-      uin,
-      todayInTci(),
-    ])
-  ).rows[0];
-  await audit("NID_PERSON_LOOKUP", uin, uin);
+  const card = await validCard(pools, uin);
+  // The unique part makes every search an entry of its own, not a retry of the first.
+  await audit("NID_PERSON_LOOKUP", `${uin}:${randomUUID()}`, uin);
   return {
     uin,
     firstName: person.first_name,
@@ -77,7 +86,7 @@ export async function findPerson(pools: AgencyPools, uinInput: string) {
     residencyBasis: person.residency_basis,
     biometrics: biometricsFor(person, holder),
     cardValidUntil: cardExpiry(person),
-    currentCard: card ? { cardNo: card.card_no, validUntil: card.valid_until } : null,
+    currentCard: card && { cardNo: card.cardNo, validUntil: card.validUntil },
   };
 }
 
@@ -284,15 +293,22 @@ export async function refreshCards(pools: AgencyPools): Promise<{ closed: string
   return { closed };
 }
 
-/** The holder's photo, to print on the card. Every view is in the audit log. */
-export async function cardPhoto(pools: AgencyPools, cardNo: string): Promise<Buffer> {
+/** The holder's photo, for the card or for another agency to check who they are. Every view is in the audit log. */
+export async function cardPhoto(pools: AgencyPools, cardNo: string, viewer: "NID" | MemberAgency): Promise<Buffer> {
   const res = await pools.nid.query<{ uin: string; jpeg: Buffer }>(
     "SELECT uin, jpeg FROM nid_cards JOIN nid_photos USING (uin) WHERE card_no = $1",
     [cardNo],
   );
   const photo = res.rows[0];
   if (!photo) throw new AgencyError(404, `There is no photo for card ${cardNo}`);
-  await audit("NID_PHOTO_VIEWED", cardNo, photo.uin);
+  await appendAuditLog({
+    sourceSystem: viewer,
+    targetSystem: "NID",
+    action: "NID_PHOTO_VIEWED",
+    requestId: `${cardNo}:${randomUUID()}`,
+    uinOrRef: photo.uin,
+    outcome: "SUCCESS",
+  });
   return photo.jpeg;
 }
 

@@ -81,7 +81,7 @@ export async function nameChild(pools: AgencyPools, certificateNo: string, input
     const islanderCardNo = await issueCardFromBirth(pools, birth, certificateNo, officerId);
     const nidCardNo = await issueCardToNamedChild(pools, uin, officerId);
     const nibMemberNo = nidCardNo
-      ? await registerNamedChild(pools, { uin, nidCardNo, dateOfBirth: birth.date_of_birth, officerId })
+      ? await registerNamedChild(pools, { uin, officerId })
       : null;
     return { certificateNo, uin, islanderCardNo, nidCardNo, nibMemberNo };
   });

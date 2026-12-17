@@ -1,5 +1,5 @@
-// End-to-end tests for UIN allocation, Immigration, Islander Status, births, NID, NIB
-// and the daily updates, run against a live gateway. They create made-up people and
+// End-to-end tests for UIN allocation, Immigration, Islander Status, births, NID, NIB,
+// NHIP and the daily updates, run against a live gateway. They create made-up people and
 // briefly rename tables to simulate failures, so they only run where ALLOW_TEST_DATA=1
 // says that the database is disposable. Each run uses its own names, so it can be repeated.
 import assert from "node:assert/strict";
@@ -196,11 +196,36 @@ const biometrics = () => ({ photo: jpeg(unique("FACE")).toString("base64"), fing
 const enrol = (holder: { uin: string }, details: object = {}) =>
   post("nid/cards", { uin: holder.uin, officerId: "NID-TEST", ...details });
 
-const joinNib = (nidCardNo: string, dateOfBirth: string) =>
-  post("nib/members", { nidCardNo, dateOfBirth, officerId: "NIB-TEST" });
+const joinNib = ({ uin }: { uin: string }) => post("nib/members", { uin, officerId: "NIB-TEST" });
+const joinNhip = ({ uin }: { uin: string }) => post("nhip/members", { uin, officerId: "NHIP-TEST" });
+
+const changeInNpr = ({ uin }: { uin: string }, field: "ADDRESS" | "SURNAME", value: string) =>
+  post("npr/simulate-change", { uin, field, value });
 
 const nidCard = async (cardNo: string) => (await rows(pools.nid, "SELECT * FROM nid_cards WHERE card_no = $1", cardNo))[0];
 const nibMember = async (uin: string) => (await rows(pools.nib, "SELECT * FROM nib_members WHERE uin = $1", uin))[0];
+const nhipMember = async (uin: string) => (await rows(pools.nhip, "SELECT * FROM members WHERE uin = $1", uin))[0];
+
+/** What an agency's page shows as waiting to be pushed, or already received, for one person. */
+async function updatesFor(agency: "nib" | "nhip", list: "waiting" | "received", uin: string): Promise<any[]> {
+  const state: any = await (await fetch(`${BASE_URL}/api/v1/${agency}/state`)).json();
+  return state[list].filter((update: any) => update.uin === uin).map((update: any) => update.changes);
+}
+
+async function death({ uin }: { uin: string }) {
+  const { hospitalReturnNo } = await ok(
+    post("step2/hospital/create-return", { eventType: "DEATH", eventDate: today, subjectUin: uin }),
+  );
+  const { requestId } = await ok(post("step2/hospital/send-return", { hospitalReturnNo }));
+  await ok(post("step2/civil/approve", { requestId }));
+}
+
+const deathReview = async (uin: string): Promise<number> =>
+  (await rows(pools.nhip, "SELECT id FROM event_review_queue WHERE uin = $1", uin))[0].id;
+
+/** Audit entries for one kind of action. */
+const audited = async (action: string): Promise<number> =>
+  Number((await pool.query("SELECT count(*) AS n FROM audit_logs WHERE purpose_code = $1", [action])).rows[0].n);
 
 function recordingLog() {
   const errors: string[] = [];
@@ -544,6 +569,11 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
       }
       const child = await ok(enrol(await islander("DESCENT", newPerson(CHILD))));
       assert.equal((await photoOf(child.cardNo)).status, 404);
+
+      const views = await audited("NID_PHOTO_VIEWED");
+      await photoOf(first.cardNo);
+      await photoOf(first.cardNo);
+      assert.equal(await audited("NID_PHOTO_VIEWED"), views + 2);
     },
 
     "a card ends with the permit, or at 12; a digital ID is issued from 14": async () => {
@@ -562,28 +592,64 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
   },
 
   NIB: {
-    "a member is verified by NID card and joins once": async () => {
+    "a UIN finds the person with their NID photo, and they join once": async () => {
       const holder = await islander();
-      const { cardNo } = await ok(enrol(holder, biometrics()));
-      await refused(joinNib(cardNo, inYears(-20)), 409, /date of birth does not match/);
-      await refused(joinNib("NID-NONE", ADULT), 404, /not found/);
-      await ok(joinNib(cardNo, ADULT));
-      await refused(joinNib(cardNo, ADULT), 409, /already member/);
+      const lookup = (uin: string) => post("nib/lookup", { uin });
+      assert.equal((await ok(lookup(holder.uin))).card, null);
+      await refused(joinNib(holder), 409, /no valid NID card/);
+      await refused(lookup("UIN-NONE"), 404, /Not in the population registry/);
+
+      const { cardNo } = await ok(enrol(holder, { ...biometrics(), photo: jpeg("holder").toString("base64") }));
+      const found = await ok(lookup(holder.uin));
+      assert.equal(found.firstName, holder.who.firstName);
+      assert.deepEqual([found.card.cardNo, found.card.hasPhoto, found.memberNo], [cardNo, true, null]);
+      const photo = await fetch(`${BASE_URL}/api/v1/nib/cards/${cardNo}/photo`);
+      assert.deepEqual(Buffer.from(await photo.arrayBuffer()), jpeg("holder"));
+
+      const { memberNo } = await ok(joinNib(holder));
+      await refused(joinNib(holder), 409, /already member/);
+      assert.equal((await ok(lookup(holder.uin))).memberNo, memberNo);
       const member = await nibMember(holder.uin);
       assert.equal(member.address, holder.who.address);
       assert.equal(member.residency_basis, "ISLANDER");
+      assert.equal(member.nid_card_no, cardNo);
+    },
+
+    "a change in the NPR waits until it is pushed, and is then listed as received": async () => {
+      const holder = await islander();
+      await ok(enrol(holder, biometrics()));
+      await ok(joinNib(holder));
+      assert.deepEqual(await updatesFor("nib", "waiting", holder.uin), []);
+
+      const address = unique("New address");
+      await ok(changeInNpr(holder, "ADDRESS", address));
+      await refused(changeInNpr(holder, "ADDRESS", address), 409, /already has that value/);
+      const changes = [{ field: "Address", from: holder.who.address, to: address }];
+      assert.deepEqual(await updatesFor("nib", "waiting", holder.uin), [changes]);
+      assert.equal((await nibMember(holder.uin)).address, holder.who.address);
+
+      await ok(post("nib/refresh"));
+      assert.equal((await nibMember(holder.uin)).address, address);
+      assert.deepEqual(await updatesFor("nib", "waiting", holder.uin), []);
+      assert.deepEqual(await updatesFor("nib", "received", holder.uin), [changes]);
+
+      const surname = unique("Married");
+      await ok(changeInNpr(holder, "SURNAME", surname));
+      await ok(post("nib/refresh"));
+      assert.equal((await nibMember(holder.uin)).full_name, `${holder.who.firstName} ${surname}`);
+      await refused(changeInNpr({ uin: "UIN-NONE" }, "ADDRESS", address), 404, /Not in the population registry/);
     },
 
     "losing a permit closes the NID card and makes the member inactive at the next refresh": async () => {
       const worker = await permit(newPerson(ADULT));
       const { cardNo } = await ok(enrol(worker, biometrics()));
-      await ok(joinNib(cardNo, ADULT));
+      await ok(joinNib(worker));
       const late = await permit(newPerson(ADULT));
-      const lateCard = await ok(enrol(late, biometrics()));
+      await ok(enrol(late, biometrics()));
 
       await ok(withdraw(worker.permitNo));
       await ok(withdraw(late.permitNo));
-      await refused(joinNib(lateCard.cardNo, ADULT), 409, /No Islander Status or permit/);
+      await refused(joinNib(late), 409, /No Islander Status or permit/);
 
       assert.ok((await ok(post("nid/refresh"))).closed.includes(cardNo));
       await ok(post("nib/refresh"));
@@ -593,11 +659,79 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
     },
   },
 
+  NHIP: {
+    "a person with an NID card is enrolled once, and gets the NPR's changes when pushed": async () => {
+      const holder = await islander();
+      await refused(joinNhip(holder), 409, /no valid NID card/);
+      await ok(enrol(holder, biometrics()));
+      assert.equal((await ok(post("nhip/lookup", { uin: holder.uin }))).card.hasPhoto, true);
+      const { memberNo } = await ok(joinNhip(holder));
+      await refused(joinNhip(holder), 409, new RegExp(`already member ${memberNo}`));
+
+      const address = unique("New address");
+      await ok(changeInNpr(holder, "ADDRESS", address));
+      assert.equal((await updatesFor("nhip", "waiting", holder.uin)).length, 1);
+      await ok(post("nhip/refresh"));
+      assert.equal((await nhipMember(holder.uin)).address, address);
+      assert.deepEqual(await updatesFor("nhip", "waiting", holder.uin), []);
+      assert.equal((await updatesFor("nhip", "received", holder.uin)).length, 1);
+    },
+
+    "coverage is on hold while a member has no right to stay": async () => {
+      const worker = await permit(newPerson(ADULT));
+      await ok(enrol(worker, biometrics()));
+      await ok(joinNhip(worker));
+      const coverage = async () => {
+        const member = await nhipMember(worker.uin);
+        return [member.coverage_status, member.hold_reason];
+      };
+      await ok(withdraw(worker.permitNo));
+      await ok(post("nhip/refresh"));
+      assert.deepEqual(await coverage(), ["BILLING_HOLD", "NO_RIGHT_TO_STAY"]);
+
+      const { applicationNo } = await ok(submitPermit(worker.who));
+      await ok(approvePermit(applicationNo, { abisSearchRef: unique("ABIS"), matchedUin: worker.uin }));
+      await ok(post("nhip/refresh"));
+      assert.deepEqual(await coverage(), ["ACTIVE", null]);
+    },
+
+    "a newborn is enrolled by the push, and their name follows once registered": async () => {
+      const child = await birth({ motherUin: (await islander()).uin });
+      assert.equal((await updatesFor("nhip", "waiting", child.uin)).length, 1);
+      await Promise.all([ok(post("nhip/refresh")), ok(post("step2/nhip/sync"))]);
+      assert.equal((await nhipMember(child.uin)).residency_basis, "ISLANDER");
+      assert.equal((await updatesFor("nhip", "received", child.uin)).length, 1);
+
+      const firstName = unique("Baby");
+      await ok(nameChild(child.certificateNo, firstName));
+      await ok(post("nhip/refresh"));
+      assert.ok((await nhipMember(child.uin)).full_name.startsWith(firstName));
+    },
+
+    "a death holds the coverage until an officer decides, once": async () => {
+      for (const [decision, status] of [["APPROVE", "TERMINATED"], ["REJECT", "ACTIVE"]] as const) {
+        const holder = await islander();
+        await ok(enrol(holder, biometrics()));
+        await ok(joinNhip(holder));
+        await death(holder);
+        await Promise.all([ok(post("nhip/refresh")), ok(post("nhip/refresh"))]);
+        assert.equal((await nhipMember(holder.uin)).hold_reason, "PENDING_DEATH_VERIFICATION");
+        assert.equal((await rows(pools.nhip, "SELECT 1 FROM event_review_queue WHERE uin = $1", holder.uin)).length, 1);
+
+        const queueId = await deathReview(holder.uin);
+        await ok(post("nhip/review", { queueId, decision }));
+        await refused(post("nhip/review", { queueId, decision }), 409, /not waiting/);
+        await ok(post("nhip/refresh"));
+        assert.equal((await nhipMember(holder.uin)).coverage_status, status);
+      }
+    },
+  },
+
   "Daily updates": {
     "one run expires a permit, closes the NID card and makes the NIB member inactive": async () => {
       const worker = await permit(newPerson(ADULT));
       const { cardNo } = await ok(enrol(worker, biometrics()));
-      await ok(joinNib(cardNo, ADULT));
+      await ok(joinNib(worker));
       await makeOverdue(worker);
 
       await dailyRunner(dailySteps(pools), recordingLog().log)();

@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { AgencyPools } from "../agencyPools.js";
 import { expireDuePermits } from "./immigration.js";
 import { refreshMembers } from "./nib.js";
+import { pushToNhip } from "./nhip.js";
 import { refreshCards } from "./nid.js";
 import { todayInTci } from "./uinAllocator.js";
 
@@ -22,6 +23,7 @@ export const dailySteps = (pools: AgencyPools): DailyStep[] => [
   { name: "expire permits", run: async () => (await expireDuePermits(pools)).expired },
   { name: "refresh NID cards", run: async () => (await refreshCards(pools)).closed },
   { name: "refresh NIB members", run: async () => (await refreshMembers(pools)).updated },
+  { name: "push NPR changes to NHIP", run: async () => (await pushToNhip(pools)).updated },
 ];
 
 /**
