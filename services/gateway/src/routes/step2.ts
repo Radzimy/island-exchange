@@ -687,53 +687,99 @@ return `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>National Population Registry (NPR) — Island Exchange</title>
 <style>
-body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
-h1 { margin: 0 0 6px; font-size: 22px; }
-.sub { color: #475569; margin-bottom: 20px; font-size: 14px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
-.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; }
-.card h2 { margin: 0 0 12px; font-size: 16px; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #f1f5f9; }
-button { background: #0f172a; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+* { box-sizing: border-box; }
+/* The page fills the window; only the list inside each card scrolls. */
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 14px 18px; height: 100vh; display: flex; flex-direction: column; gap: 10px; background: #f8fafc; color: #0f172a; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
+h1 { margin: 0; font-size: 20px; }
+.sub { color: #475569; font-size: 13px; }
+/* Two equal rows, at least 250px each on a very short window. */
+.grid { flex: 1; min-height: 512px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.card { display: flex; flex-direction: column; min-height: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; }
+.card h2 { margin: 0 0 8px; font-size: 15px; }
+.card h3 { margin: 14px 0 6px; font-size: 13px; }
+.scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
+.fields { display: grid; gap: 6px; margin-bottom: 8px; }
+.fields.hospital { grid-template-columns: 72px minmax(0, 1fr) minmax(0, 1fr) 82px; }
+.fields.hospital button { grid-column: span 2; }
+.fields.naming { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+input, select { width: 100%; min-width: 0; font: inherit; font-size: 12px; padding: 4px 5px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: inherit; }
+table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11.5px; }
+th, td { text-align: left; padding: 5px 4px; border-bottom: 1px solid #f1f5f9; overflow-wrap: anywhere; }
+th { position: sticky; top: -1px; z-index: 1; padding-top: 6px; background: #fff; }
+/* Column widths, so every table fits its card. The last column takes what is left. */
+#hospital-box th:nth-child(1) { width: 20%; } #hospital-box th:nth-child(2) { width: 12.5%; } #hospital-box th:nth-child(3) { width: 25%; } #hospital-box th:nth-child(4) { width: 22%; }
+#civil-box th:nth-child(1) { width: 24%; } #civil-box th:nth-child(2) { width: 20%; } #civil-box th:nth-child(3) { width: 13%; } #civil-box th:nth-child(4) { width: 23%; }
+#certs-box th:nth-child(1) { width: 14%; } #certs-box th:nth-child(2) { width: 32%; } #certs-box th:nth-child(3) { width: 32%; }
+#npr-box th:nth-child(1) { width: 32%; } #npr-box th:nth-child(2) { width: 44%; }
+#nhip-box th:nth-child(1) { width: 27%; } #nhip-box th:nth-child(2) { width: 28%; } #nhip-box th:nth-child(3) { width: 20%; }
+#queue-box th:nth-child(1) { width: 9%; } #queue-box th:nth-child(2) { width: 28%; } #queue-box th:nth-child(3) { width: 29%; }
+#audit-box th:nth-child(1) { width: 28%; } #audit-box th:nth-child(2) { width: 25%; } #audit-box th:nth-child(3) { width: 26%; }
+button { background: #0f172a; color: #fff; border: 0; border-radius: 6px; padding: 5px 8px; cursor: pointer; font-size: 11.5px; }
+td button { padding: 5px; }
 button.secondary { background: #475569; }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
-.badge { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #e2e8f0; font-size: 11px; }
-#banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: #e0f2fe; color: #0369a1; display: none; font-size: 13px; }
+.badge { display: inline-block; padding: 2px 6px; border-radius: 9px; background: #e2e8f0; font-size: 10.5px; }
+#banner { padding: 8px 12px; border-radius: 8px; background: #e0f2fe; color: #0369a1; display: none; font-size: 13px; }
+/* Smaller laptops: slightly smaller text, so words stay whole. */
+@media (max-width: 1399px) { table, button { font-size: 10.5px; } .badge { padding: 2px 5px; font-size: 9.5px; } }
+/* Narrower than a laptop: fewer columns, and the page itself scrolls. */
+@media (max-width: 1099px) { .grid { flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: none; grid-auto-rows: 340px; } }
+@media (max-width: 719px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 </style>
 </head>
 <body>
-<h1>National Population Registry (NPR)</h1>
-<div class="sub">Hospital HMS → Island Exchange → Civil Registry → NPR → NHIP</div>
+<header>
+  <h1>National Population Registry (NPR)</h1>
+  <div class="sub">Hospital HMS → Island Exchange → Civil Registry → NPR → NHIP</div>
+</header>
 <div id="banner"></div>
 <div class="grid">
 <div class="card">
-  <h2>1. Hospital HMS Returns</h2><div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select><input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" style="width:130px" /><input id="nr-father" placeholder="Father UIN (if known)" style="width:150px" /><input id="nr-subject" placeholder="Subject UIN" style="width:120px" /><input id="nr-date" data-date style="width:100px" /><select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select><button onclick="createReturn()">+ New Return</button></div>
-  <div id="hospital-box">Loading...</div>
+  <h2>1. Hospital HMS Returns</h2>
+  <div class="fields hospital">
+    <select id="nr-type"><option value="BIRTH">BIRTH</option><option value="DEATH">DEATH</option></select>
+    <input id="nr-mother" placeholder="Mother UIN" value="UIN-100001" />
+    <input id="nr-father" placeholder="Father UIN" title="Leave blank if not known" />
+    <input id="nr-date" data-date />
+    <select id="nr-sex"><option value="F">F</option><option value="M">M</option><option value="U">U</option></select>
+    <input id="nr-subject" placeholder="Subject UIN" />
+    <button onclick="createReturn()">+ New Return</button>
+  </div>
+  <div id="hospital-box" class="scroll">Loading...</div>
 </div>
 <div class="card">
   <h2>2. Civil Registry Staged Returns</h2>
-  <div id="civil-box">Loading...</div>
+  <div id="civil-box" class="scroll">Loading...</div>
 </div>
 <div class="card">
   <h2>3. Committed Birth &amp; Death Certificates</h2>
-  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><input id="cn-cert" placeholder="Birth cert no." style="width:130px" /><input id="cn-first" placeholder="First name" style="width:100px" /><input id="cn-middle" placeholder="Middle name" style="width:100px" /><input id="cn-surname" placeholder="Surname" style="width:100px" /><input id="cn-officer" placeholder="Officer ID" style="width:90px" /><button onclick="nameChild()">Register child's name</button></div>
-  <div id="certs-box">Loading...</div>
+  <div class="fields naming">
+    <input id="cn-cert" placeholder="Birth cert no." />
+    <input id="cn-first" placeholder="First name" />
+    <input id="cn-middle" placeholder="Middle name" />
+    <input id="cn-surname" placeholder="Surname" />
+    <input id="cn-officer" placeholder="Officer ID" />
+    <button onclick="nameChild()">Register child's name</button>
+  </div>
+  <div id="certs-box" class="scroll">Loading...</div>
 </div>
 <div class="card">
   <h2>4. NPR Population Registry</h2>
-  <div id="npr-box">Loading...</div>
+  <div id="npr-box" class="scroll">Loading...</div>
 </div>
 <div class="card">
   <h2>5. NHIP Members &amp; Review Queue</h2>
-  <div style="margin-bottom:10px;"><button onclick="syncNhip()">Sync NPR Events to NHIP</button></div>
-  <div id="nhip-box">Loading...</div>
-  <h3 style="margin:14px 0 8px;font-size:14px;">Death Review Queue</h3>
-  <div id="queue-box">Loading...</div>
+  <div style="margin-bottom:8px"><button onclick="syncNhip()">Sync NPR Events to NHIP</button></div>
+  <div class="scroll">
+    <div id="nhip-box">Loading...</div>
+    <h3>Death Review Queue</h3>
+    <div id="queue-box">Loading...</div>
+  </div>
 </div>
 <div class="card">
   <h2>6. Island Exchange Audit Log (Hash-Chained)</h2>
-  <div id="audit-box">Loading...</div>
+  <div id="audit-box" class="scroll">Loading...</div>
 </div>
 </div>
 <script>
@@ -785,6 +831,8 @@ function escapeHtml(s) {
   el.textContent = s;
   return el.innerHTML;
 }
+// Lets long codes such as SENT_TO_EXCHANGE wrap after an underscore instead of inside a word.
+const wrapCode = (code) => String(code).replaceAll("_", "_<wbr>");
 async function syncNhip() {
   try {
     const out = await api("/api/v1/step2/nhip/sync", {});
@@ -802,11 +850,11 @@ async function reviewQueue(queueId, decision) {
 async function loadState() {
   try {
     const s = await api("/api/v1/step2/state");
-    document.getElementById("hospital-box").innerHTML = "<table><tr><th>Return</th><th>Type</th><th>Subject/Mother</th><th>Status</th><th>Action</th></tr>" +
-      (s.hospitalReturns || []).map(function(r) { var sent = r.status === "SENT_TO_EXCHANGE" || r.status === "COMMITTED"; return "<tr><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td>" + (r.subject_uin || r.mother_uin || "-") + "</td><td><span class='badge'>" + r.status + "</span></td><td><button " + (sent ? "disabled " : "") + "onclick='sendReturn(" + JSON.stringify(r.hospital_return_no) + ")'>" + (sent ? "Sent" : "Send via Exchange") + "</button></td></tr>"; }).join("") + "</table>";
+    document.getElementById("hospital-box").innerHTML = "<table><tr><th>Return</th><th>Type</th><th>Subject/<wbr>Mother</th><th>Status</th><th>Action</th></tr>" +
+      (s.hospitalReturns || []).map(function(r) { var sent = r.status === "SENT_TO_EXCHANGE" || r.status === "COMMITTED"; return "<tr><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td>" + (r.subject_uin || r.mother_uin || "-") + "</td><td><span class='badge'>" + wrapCode(r.status) + "</span></td><td><button " + (sent ? "disabled " : "") + "onclick='sendReturn(" + JSON.stringify(r.hospital_return_no) + ")'>" + (sent ? "Sent" : "Send via Exchange") + "</button></td></tr>"; }).join("") + "</table>";
 
     document.getElementById("civil-box").innerHTML = "<table><tr><th>Request</th><th>Return</th><th>Type</th><th>Status</th><th>Action</th></tr>" +
-      (s.civilReturns || []).map(function(r) { return "<tr><td>" + r.request_id + "</td><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td><span class='badge'>" + r.civil_status + "</span></td><td><button " + (r.civil_status === "COMMITTED" ? "disabled " : "") + "onclick='approveCivil(" + JSON.stringify(r.request_id) + ")'>Approve &amp; Commit</button></td></tr>"; }).join("") + "</table>";
+      (s.civilReturns || []).map(function(r) { return "<tr><td>" + r.request_id + "</td><td>" + r.hospital_return_no + "</td><td>" + r.event_type + "</td><td><span class='badge'>" + wrapCode(r.civil_status) + "</span></td><td><button " + (r.civil_status === "COMMITTED" ? "disabled " : "") + "onclick='approveCivil(" + JSON.stringify(r.request_id) + ")'>Approve &amp; Commit</button></td></tr>"; }).join("") + "</table>";
 
     document.getElementById("certs-box").innerHTML = "<table><tr><th>Kind</th><th>Cert No</th><th>UIN</th><th>Date</th></tr>" +
       [...(s.birthRecords || []).map(b => "<tr><td>BIRTH</td><td>" + b.certificate_no + "</td><td>" + b.child_uin + "</td><td>" + String(b.date_of_birth).slice(0,10) + "</td></tr>"),
@@ -816,10 +864,10 @@ async function loadState() {
       (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + escapeHtml(p.full_name) + "</td><td><span class='badge'>" + p.life_status + "</span></td></tr>").join("") + "</table>";
 
     document.getElementById("nhip-box").innerHTML = "<table><tr><th>Member</th><th>UIN</th><th>Coverage</th><th>Hold</th></tr>" +
-      (s.nhipMembers || []).map(m => "<tr><td>" + m.member_no + "</td><td>" + m.uin + "</td><td><span class='badge'>" + m.coverage_status + "</span></td><td>" + (m.hold_reason || "-") + "</td></tr>").join("") + "</table>";
+      (s.nhipMembers || []).map(m => "<tr><td>" + m.member_no + "</td><td>" + m.uin + "</td><td><span class='badge'>" + wrapCode(m.coverage_status) + "</span></td><td>" + wrapCode(m.hold_reason || "-") + "</td></tr>").join("") + "</table>";
 
     document.getElementById("queue-box").innerHTML = "<table><tr><th>ID</th><th>UIN</th><th>Status</th><th>Action</th></tr>" +
-      (s.nhipQueue || []).map(function(q) { return "<tr><td>#" + q.id + "</td><td>" + q.uin + "</td><td><span class='badge'>" + q.review_status + "</span></td><td>" + (q.review_status === "PENDING_REVIEW" ? "<button onclick='reviewQueue(" + q.id + ",\\"APPROVE\\")'>Approve</button> <button class='secondary' onclick='reviewQueue(" + q.id + ",\\"REJECT\\")'>Reject</button>" : "-") + "</td></tr>"; }).join("") + "</table>";
+      (s.nhipQueue || []).map(function(q) { return "<tr><td>#" + q.id + "</td><td>" + q.uin + "</td><td><span class='badge'>" + wrapCode(q.review_status) + "</span></td><td>" + (q.review_status === "PENDING_REVIEW" ? "<button onclick='reviewQueue(" + q.id + ",\\"APPROVE\\")'>Approve</button> <button class='secondary' onclick='reviewQueue(" + q.id + ",\\"REJECT\\")'>Reject</button>" : "-") + "</td></tr>"; }).join("") + "</table>";
 
     document.getElementById("audit-box").innerHTML = "<table><tr><th>Flow</th><th>Action</th><th>Ref</th><th>Hash Prefix</th></tr>" +
       (s.auditLogs || []).map(function(a) {
@@ -827,7 +875,7 @@ async function loadState() {
         var dst = a.target_system || a.provider_agency_code || (a.provider_agency_id ? String(a.provider_agency_id).slice(0, 8) : "-");
         var act = a.action || a.purpose_code || "-";
         var ref = a.uin_or_ref || a.request_id || "-";
-        return "<tr><td>" + src + " &rarr; " + dst + "</td><td>" + act + "</td><td>" + ref + "</td><td><code>" + String(a.entry_hash || "").slice(0, 12) + "</code></td></tr>";
+        return "<tr><td>" + wrapCode(src) + " &rarr; " + wrapCode(dst) + "</td><td>" + wrapCode(act) + "</td><td>" + ref + "</td><td><code>" + String(a.entry_hash || "").slice(0, 12) + "</code></td></tr>";
       }).join("") + "</table>";
       (s.auditLogs || []).map(a => "<tr><td>" + a.source_system + " → " + a.target_system + "</td><td>" + a.action + "</td><td>" + (a.uin_or_ref || a.request_id) + "</td><td><code>" + String(a.entry_hash).slice(0,12) + "</code></td></tr>").join("") + "</table>";
   } catch (e) {
