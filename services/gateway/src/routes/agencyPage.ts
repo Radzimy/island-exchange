@@ -45,7 +45,7 @@ nav a { margin-right: 12px; font-size: 13px; }
 </style>
 </head>
 <body>
-<nav><a href="/step2">Step 2</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a></nav>
+<nav><a href="/npr">NPR</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a></nav>
 <h1>${page.title}</h1>
 <div class="sub">${page.flow}</div>
 <div id="banner" role="status" hidden></div>

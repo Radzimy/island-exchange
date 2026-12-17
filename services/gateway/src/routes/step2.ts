@@ -231,7 +231,7 @@ try {
 } catch (err) {
   reply.code(500);
   return {
-    error: err instanceof Error ? err.message : "Failed to load Step 2 state",
+    error: err instanceof Error ? err.message : "Failed to load NPR state",
   };
 }
 });
@@ -675,14 +675,17 @@ async (req, reply) => {
 }
 );
 
-app.get("/step2", async (_req, reply) => {
+// The page was called Step 2 at first; old links still work.
+app.get("/step2", async (_req, reply) => reply.redirect("/npr"));
+
+app.get("/npr", async (_req, reply) => {
 reply.type("text/html; charset=utf-8");
 return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Island Exchange — Step 2 Prototype</title>
+<title>National Population Registry (NPR) — Island Exchange</title>
 <style>
 body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }
 h1 { margin: 0 0 6px; font-size: 22px; }
@@ -700,7 +703,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>
 </head>
 <body>
-<h1>Island Exchange — Step 2 Prototype</h1>
+<h1>National Population Registry (NPR)</h1>
 <div class="sub">Hospital HMS → Island Exchange → Civil Registry → NPR → NHIP</div>
 <div id="banner"></div>
 <div class="grid">

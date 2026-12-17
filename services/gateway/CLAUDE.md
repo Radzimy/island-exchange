@@ -16,6 +16,7 @@
 - Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql` and `008_nib.sql`.
 - Built Islander Status (birth, descent and family Grant applications, approval, cards, revoking or giving up status) in `src/services/islanderStatus.ts`, with a page at `/islander-status`. Needs `db/migrations/006_islander_status.sql`, after `005`.
 - Built Immigration (applications, approval, renewal, expiry, withdrawal) in `src/services/immigration.ts`, with NPR updates in `src/services/nprResidency.ts` and a page at `/immigration`. Needs `db/migrations/005_immigration.sql`.
+- Renamed the Step 2 page to NPR: it is at `/npr`, and `/step2` redirects there. The API paths (`/api/v1/step2/...`) and `src/routes/step2.ts` keep the old name.
 - Fixed `/step2` audit log table rendering in `src/routes/step2.ts` to read `consumer_agency_id`, `provider_agency_id`, and `purpose_code` instead of `undefined` fields.
 - Updated UIN format direction from `UIN-TCI-` / 6-digit `UIN-XXXXXX` toward non-sequential 12-digit UINs (`UIN-XXXXXXXXXXXX` with 11 random digits + 1 Verhoeff check digit) and migrated `UIN-TCI-` strings in code and PostgreSQL rows.
 - Added Hospital HMS **+ New Return** UI/endpoint work and button disabling logic for sent/committed returns in `src/routes/step2.ts`.
