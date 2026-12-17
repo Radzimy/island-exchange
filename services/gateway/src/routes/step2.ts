@@ -17,6 +17,7 @@ import { grantStatusAtBirth, nameChild, type ChildName } from "../services/birth
 import { scheduleDailyUpdates } from "../services/dailyUpdates.js";
 import { text } from "./agencySchemas.js";
 import { dateFieldsScript } from "./dateFields.js";
+import { columnWidths, pageStyles } from "./pageStyles.js";
 import { immigrationRoutes } from "./immigration.js";
 import { islanderStatusRoutes } from "./islanderStatus.js";
 import { nibRoutes } from "./nib.js";
@@ -687,42 +688,23 @@ return `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>National Population Registry (NPR) — Island Exchange</title>
 <style>
-* { box-sizing: border-box; }
-/* The page fills the window; only the list inside each card scrolls. */
-body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 14px 18px; height: 100vh; display: flex; flex-direction: column; gap: 10px; background: #f8fafc; color: #0f172a; }
-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
-h1 { margin: 0; font-size: 20px; }
-.sub { color: #475569; font-size: 13px; }
-/* Two equal rows, at least 250px each on a very short window. */
-.grid { flex: 1; min-height: 512px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.card { display: flex; flex-direction: column; min-height: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; }
-.card h2 { margin: 0 0 8px; font-size: 15px; }
+${pageStyles}
+.grid { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); }
 .card h3 { margin: 14px 0 6px; font-size: 13px; }
-.scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; }
 .fields { display: grid; gap: 6px; margin-bottom: 8px; }
 .fields.hospital { grid-template-columns: 72px minmax(0, 1fr) minmax(0, 1fr) 82px; }
 .fields.hospital button { grid-column: span 2; }
 .fields.naming { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-input, select { width: 100%; min-width: 0; font: inherit; font-size: 12px; padding: 4px 5px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: inherit; }
-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11.5px; }
-th, td { text-align: left; padding: 5px 4px; border-bottom: 1px solid #f1f5f9; overflow-wrap: anywhere; }
-th { position: sticky; top: -1px; z-index: 1; padding-top: 6px; background: #fff; }
-/* Column widths, so every table fits its card. The last column takes what is left. */
-#hospital-box th:nth-child(1) { width: 20%; } #hospital-box th:nth-child(2) { width: 12.5%; } #hospital-box th:nth-child(3) { width: 25%; } #hospital-box th:nth-child(4) { width: 22%; }
-#civil-box th:nth-child(1) { width: 24%; } #civil-box th:nth-child(2) { width: 20%; } #civil-box th:nth-child(3) { width: 13%; } #civil-box th:nth-child(4) { width: 23%; }
-#certs-box th:nth-child(1) { width: 14%; } #certs-box th:nth-child(2) { width: 32%; } #certs-box th:nth-child(3) { width: 32%; }
-#npr-box th:nth-child(1) { width: 32%; } #npr-box th:nth-child(2) { width: 44%; }
-#nhip-box th:nth-child(1) { width: 27%; } #nhip-box th:nth-child(2) { width: 28%; } #nhip-box th:nth-child(3) { width: 20%; }
-#queue-box th:nth-child(1) { width: 9%; } #queue-box th:nth-child(2) { width: 28%; } #queue-box th:nth-child(3) { width: 29%; }
-#audit-box th:nth-child(1) { width: 28%; } #audit-box th:nth-child(2) { width: 25%; } #audit-box th:nth-child(3) { width: 26%; }
-button { background: #0f172a; color: #fff; border: 0; border-radius: 6px; padding: 5px 8px; cursor: pointer; font-size: 11.5px; }
-td button { padding: 5px; }
-button.secondary { background: #475569; }
-button:disabled { opacity: 0.45; cursor: not-allowed; }
 .badge { display: inline-block; padding: 2px 6px; border-radius: 9px; background: #e2e8f0; font-size: 10.5px; }
-#banner { padding: 8px 12px; border-radius: 8px; background: #e0f2fe; color: #0369a1; display: none; font-size: 13px; }
-/* Smaller laptops: slightly smaller text, so words stay whole. */
-@media (max-width: 1399px) { table, button { font-size: 10.5px; } .badge { padding: 2px 5px; font-size: 9.5px; } }
+#banner { display: none; }
+${columnWidths("hospital-box", [20, 12.5, 25, 22])}
+${columnWidths("civil-box", [24, 20, 13, 23])}
+${columnWidths("certs-box", [14, 32, 32])}
+${columnWidths("npr-box", [32, 44])}
+${columnWidths("nhip-box", [27, 28, 20])}
+${columnWidths("queue-box", [9, 28, 29])}
+${columnWidths("audit-box", [28, 25, 26])}
+@media (max-width: 1399px) { .badge { padding: 2px 5px; font-size: 9.5px; } }
 /* Narrower than a laptop: fewer columns, and the page itself scrolls. */
 @media (max-width: 1099px) { .grid { flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: none; grid-auto-rows: 340px; } }
 @media (max-width: 719px) { .grid { grid-template-columns: minmax(0, 1fr); } }

@@ -1,12 +1,15 @@
 import { agencyPage } from "./agencyPage.js";
+import { columnWidths } from "./pageStyles.js";
 
 export const nidPage = agencyPage({
   title: "RISD — National ID",
   flow: "Person checked against the National Population Registry → NID card (biometrics from 12, digital ID from 14)",
   apiBase: "/api/v1/nid/",
+  layout: "stacked",
+  styles: columnWidths("cards", [10, 12, 15, 8, 9, 8, 14, 8, 7]),
   body: `<div class="card">
   <h2>Enrol and issue a card</h2>
-  <form id="enrol-form">
+  <div class="scroll"><form id="enrol-form">
     <label>UIN<input name="uin" required /></label>
     <label>First name<input name="firstName" required /></label>
     <label>Surname<input name="surname" required /></label>
@@ -18,13 +21,13 @@ export const nidPage = agencyPage({
     <label>Reason for replacing a valid card<input name="replaceReason" /></label>
     <label>Officer ID<input name="officerId" required /></label>
     <button>Check and issue card</button>
-  </form>
+  </form></div>
 </div>
 
 <div class="card">
   <h2>Cards</h2>
-  <p><button id="refresh">Check all cards against the NPR</button></p>
-  <table id="cards"></table>
+  <p class="tools"><button id="refresh">Check all cards against the NPR</button></p>
+  <div class="scroll"><table id="cards"></table></div>
 </div>`,
   script: `async function load() {
   try {

@@ -1,4 +1,5 @@
 import { dateFieldsScript } from "./dateFields.js";
+import { pageStyles } from "./pageStyles.js";
 
 // Shared by the agency pages (Immigration, Islander Status, NID, NIB): layout, helpers, and
 // approving or rejecting an application, including possible-duplicate review.
@@ -7,11 +8,16 @@ import { dateFieldsScript } from "./dateFields.js";
 /**
  * The page's script runs after the helpers, must define load(), and can use
  * api(path, body), act(fn), table(), button(), openApprove() and reject().
+ * The body is the page's cards: four of equal size ("quarters"), or a form above
+ * a list that fills the rest of the window ("stacked").
  */
 export function agencyPage(page: {
   title: string;
   flow: string;
   apiBase: string;
+  layout: "quarters" | "stacked";
+  /** Column widths for the page's tables, from columnWidths(). */
+  styles: string;
   body: string;
   script: string;
 }): string {
@@ -22,35 +28,42 @@ export function agencyPage(page: {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${page.title} — Island Exchange</title>
 <style>
-body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #f8fafc; color: #0f172a; }
-h1 { margin: 0 0 4px; font-size: 22px; }
-.sub { color: #64748b; margin-bottom: 18px; font-size: 13px; }
-.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
-.card h2 { margin: 0 0 12px; font-size: 16px; }
-form, dialog form { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; align-items: end; }
-label { display: grid; gap: 3px; font-size: 12px; color: #475569; }
-input, select { font: inherit; font-size: 13px; padding: 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #f1f5f9; }
-button { background: #0f172a; color: #fff; border: 0; border-radius: 6px; padding: 7px 10px; cursor: pointer; font-size: 12px; margin-right: 4px; }
-button.secondary { background: #475569; }
-#banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: #e0f2fe; color: #0369a1; font-size: 13px; }
+${pageStyles}
+.quarters { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+.stacked { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.tools { margin: 0 0 8px; }
+form { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px 8px; align-items: end; }
+.stacked form, dialog form { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+form button { padding: 6px 8px; }
+label { display: grid; gap: 2px; font-size: 11px; color: #475569; }
+.wide { grid-column: span 2; }
+td { white-space: pre-line; }
+td button { margin: 1px 4px 1px 0; }
 #banner.error { background: #fee2e2; color: #991b1b; }
 dialog { border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px; width: min(680px, 90vw); }
 dialog h2 { margin: 0 0 12px; font-size: 16px; }
+dialog input[type=checkbox] { width: auto; height: auto; }
 .full { grid-column: 1 / -1; }
+.full button { margin-right: 6px; }
 .warn { color: #991b1b; font-size: 13px; }
 [hidden] { display: none !important; }
 nav a { margin-right: 12px; font-size: 13px; }
+${page.styles}
+/* Narrower than a laptop: one card per row, and the page itself scrolls. */
+@media (max-width: 1099px) { .grid { flex: none; grid-template-columns: minmax(0, 1fr); } .quarters { grid-template-rows: none; grid-auto-rows: 340px; } .stacked { grid-template-rows: auto 400px; } }
 </style>
 </head>
 <body>
 <nav><a href="/npr">NPR</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a></nav>
-<h1>${page.title}</h1>
-<div class="sub">${page.flow}</div>
+<header>
+  <h1>${page.title}</h1>
+  <div class="sub">${page.flow}</div>
+</header>
 <div id="banner" role="status" hidden></div>
 
+<main class="grid ${page.layout}">
 ${page.body}
+</main>
 
 <dialog id="approve-dialog">
   <h2 id="approve-title"></h2>
@@ -87,12 +100,16 @@ const values = (form) => Object.fromEntries([...new FormData(form)]
   .filter(([, v]) => String(v).trim() !== "")
   .map(([name, v]) => { const field = form.elements[name]; return [name, field.dataset?.date === undefined ? v : isoDate(field)]; }));
 
+// Lets long codes such as PERMIT_GRANTED wrap after an underscore instead of inside a word.
+const codeParts = (text) => (text.match(/[^_]*_|[^_]+/g) ?? []).flatMap((part, i) => i ? [document.createElement("wbr"), part] : [part]);
+// Puts each part on its own line in one cell, leaving out empty ones.
+const lines = (...parts) => parts.filter(Boolean).join("\\n") || "-";
 function table(id, headings, rows) {
   const row = (tag, cells) => {
     const tr = document.createElement("tr");
     for (const cell of cells) {
       const el = document.createElement(tag);
-      if (Array.isArray(cell)) el.append(...cell); else el.textContent = cell ?? "-";
+      el.append(...(Array.isArray(cell) ? cell : codeParts(String(cell ?? "-"))));
       tr.append(el);
     }
     return tr;
