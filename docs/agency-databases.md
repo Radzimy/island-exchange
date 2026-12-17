@@ -1,7 +1,7 @@
-# Agency databases: Immigration, Islander Status, NIB and NID
+# Agency databases: Immigration, Islander Status, NIB, NID and NHIP
 
 Requirements given by the project owner on 2026-12-16. Sections 1–4 record what
-was asked for. "Current state" and "Open questions" are engineering notes, not
+was asked for, and section 5 was added on 2026-12-18. "Current state" and "Open questions" are engineering notes, not
 requirements.
 
 ## How data flows
@@ -12,6 +12,7 @@ requirements.
 | Islander Status | Department of Citizenship and Naturalisation | Provider: a granted status adds the person to the NPR |
 | NID | Registration and Identity Services Department (RISD) | Consumer: checks the person against the NPR before issuing an ID |
 | NIB | National Insurance Board | Consumer of both: verifies ID with the NID, takes data from the NPR |
+| NHIP | National Health Insurance Plan | Consumer of both, like the NIB |
 
 ## 1. Immigration
 
@@ -66,6 +67,10 @@ At registration, the NIB verifies the person's ID with the NID database and take
 data from the NPR: UIN, name, date of birth, sex, citizenship, address, and whether they
 are an Islander or which permit they hold.
 
+At the NIB screen the officer enters the person's UIN. If the person is found, their
+details are filled in, with the photo from their NID card. The screen also simulates the
+NPR pushing its data to the NIB when something changes.
+
 ## 4. NID
 
 TCI Islanders and long-term residents (permit holders) need an NID card. Short-term
@@ -78,6 +83,10 @@ issued.
 
 - **From age 12:** face and fingerprint biometrics are captured.
 - **From age 14:** the person is also given a digital ID.
+
+## 5. NHIP
+
+The health insurance plan needs a screen that works in the same way as the NIB's.
 
 ## Decisions
 
@@ -107,9 +116,16 @@ issued.
   are stored in `residency_events` too.
 - **NID is built:** page at `/nid`, routes under `/api/v1/nid`, tables in a database of
   its own, `db_nid` (`db/migrations/007_nid.sql`, `009_nid_without_abis.sql` and `010_nid_photos.sql`).
-- **NIB registration is built:** page at `/nib`, routes under `/api/v1/nib`, table
-  `nib_members` in `db/migrations/008_nib.sql`. Contributions and benefits are not built.
+- **NIB registration is built:** page at `/nib`, routes under `/api/v1/nib`, tables
+  `nib_members` (`db/migrations/008_nib.sql`) and `npr_updates` (`011_npr_updates.sql`). Contributions and benefits are not built.
   An older draft table in the development database, `nib_insured_persons`, is not used.
+- **NHIP is built:** page at `/nhip`, routes under `/api/v1/nhip`, tables in `db_nhip`
+  (`004_step2_agency_databases.sql` and `011_npr_updates.sql`). The NHIP card on `/npr` uses
+  the same services.
+- **Updates from the NPR are simulated:** the NIB and NHIP pages list what has changed in the
+  NPR since the agency last heard, push it with a button, and keep a list of what was
+  received (`src/services/nprUpdates.ts`). A form on both pages changes an address or
+  surname in the NPR, to have something to push.
 - **Islander Status at birth is built:** approving a birth on `/npr` makes the child an
   Islander if a parent is one. Registering the child's name there issues the Islander
   Status card, the NID card and the NIB membership.
@@ -154,8 +170,8 @@ Also not confirmed by the project owner:
   Islander parent counts as an Islander since their own birth.
 - A child first named at 12 or over gets the Islander Status card only, and enrols at the
   NID in person for biometrics. A child who has died can be named but gets no cards.
-- A child's name is registered once, at the Civil Registry. Correcting it, and passing it
-  on to NHIP, which still shows the newborn placeholder, are not built.
+- A child's name is registered once, at the Civil Registry. Correcting it there is not
+  built. NHIP gets the name with the next push.
 - Children who are Islanders by birth keep their status if a parent's is revoked.
 - The officer checks the proof of descent and the parents' status. The system records
   the relative and certificate number but does not verify them.
@@ -190,21 +206,37 @@ Also not confirmed by the project owner:
 - The photo comes from the computer's camera or a file. No fingerprint scanner or card
   printer is connected: the scan is simulated and only a reference is stored, and the card
   prints through the browser.
-- Each time a card's photo is opened, it is recorded in the audit log.
+- Each time a card's photo is opened, by any agency, it is recorded in the audit log. The log
+  has no column for the person or the officer, so it shows that a photo was opened and by
+  which agency, not whose photo it was.
 - The digital ID is a number that stays the same when a card is replaced. It is issued
   with the card from age 14, or by a button for a holder who has turned 14.
 - Because the NID's captures are not searched in ABIS, they are no longer recorded in the
   NPR's `person_biometrics`. The duplicate check therefore keeps comparing the details of
   people whose only biometrics are the NID's.
-- The NIB needs a valid NID card and the matching date of birth to register someone.
+- The NIB needs a valid NID card to register someone. The officer compares the photo and
+  details with the person, so the date of birth is no longer typed in. The photo stays in the
+  NID database; the NIB and NHIP only show it.
 - NIB members who die or lose the right to stay become inactive, not deleted, and become
   active again if they regain it.
 - Both refresh actions run automatically every day (see "Daily updates"), or at once with
   a button.
 
+## Assumptions in the NHIP build
+
+Also not confirmed by the project owner:
+
+- The same people can join as at the NIB, and they also need a valid NID card.
+- Every newborn is enrolled by the push, as before, whatever their parents' status.
+- When a permit or Islander Status ends, coverage goes on hold, and is restored if the person
+  regains the right to stay. Members from before this build have no such basis on record, so
+  they are not put on hold until the NPR has sent one.
+- A death puts coverage on hold until an officer approves it (coverage ends) or rejects it
+  (coverage is restored). Rejecting it does not change the NPR.
+
 ## Daily updates
 
-The gateway expires permits, then refreshes NID cards, then NIB members
+The gateway expires permits, then refreshes NID cards and NIB members, then pushes to NHIP
 (`src/services/dailyUpdates.ts`):
 
 - It does this when it starts, which catches up on any days it was off, and then within

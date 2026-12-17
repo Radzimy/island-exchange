@@ -1,14 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { AgencyPools } from "../agencyPools.js";
-import { nibState, refreshMembers, registerMember } from "../services/nib.js";
-import { text } from "./agencySchemas.js";
+import { findPerson, nibState, refreshMembers, registerMember } from "../services/nib.js";
+import { memberSchema, requiredText } from "./agencySchemas.js";
 import { nibPage } from "./nibPage.js";
-
-const memberSchema = {
-  type: "object",
-  required: ["nidCardNo", "dateOfBirth", "officerId"],
-  properties: { nidCardNo: text, dateOfBirth: text, officerId: text },
-};
+import { photoRoute } from "./photoRoute.js";
 
 export async function nibRoutes(app: FastifyInstance, opts: { agencyPools: AgencyPools }) {
   const pools = opts.agencyPools;
@@ -20,7 +15,13 @@ export async function nibRoutes(app: FastifyInstance, opts: { agencyPools: Agenc
 
   app.get("/api/v1/nib/state", async () => nibState(pools));
 
-  app.post<{ Body: { nidCardNo: string; dateOfBirth: string; officerId: string } }>(
+  // A POST, so the UIN stays out of addresses and logs.
+  app.post<{ Body: { uin: string } }>("/api/v1/nib/lookup", { schema: { body: requiredText("uin") } }, async (req) =>
+    findPerson(pools, req.body.uin),
+  );
+  photoRoute(app, pools, "/api/v1/nib", "NIB");
+
+  app.post<{ Body: { uin: string; officerId: string } }>(
     "/api/v1/nib/members",
     { schema: { body: memberSchema } },
     async (req, reply) => {

@@ -12,14 +12,16 @@ import {
   type EntryPoint,
 } from "../services/uinAllocator.js";
 import { inTransaction } from "../transaction.js";
-import { AgencyError } from "../services/agencyCommon.js";
+import { AgencyError, required } from "../services/agencyCommon.js";
 import { grantStatusAtBirth, nameChild, type ChildName } from "../services/births.js";
 import { scheduleDailyUpdates } from "../services/dailyUpdates.js";
+import { changeDetails, DETAIL_FIELDS } from "../services/nprResidency.js";
 import { text } from "./agencySchemas.js";
 import { dateFieldsScript } from "./dateFields.js";
 import { columnWidths, pageStyles } from "./pageStyles.js";
 import { immigrationRoutes } from "./immigration.js";
 import { islanderStatusRoutes } from "./islanderStatus.js";
+import { nhipRoutes } from "./nhip.js";
 import { nibRoutes } from "./nib.js";
 import { nidRoutes } from "./nid.js";
 
@@ -111,6 +113,7 @@ export async function step2Routes(app: FastifyInstance) {
   await app.register(islanderStatusRoutes, { agencyPools });
   await app.register(nidRoutes, { agencyPools });
   await app.register(nibRoutes, { agencyPools });
+  await app.register(nhipRoutes, { agencyPools });
   scheduleDailyUpdates(app, agencyPools);
 
   app.post<{ Body: AllocateUinBody }>(
@@ -528,152 +531,31 @@ app.post<{ Params: { certificateNo: string }; Body: ChildName }>(
   async (req) => nameChild(agencyPools, req.params.certificateNo, req.body)
 );
 
-app.post("/api/v1/step2/nhip/sync", async (_req, reply) => {
-try {
-  const pendingEvents = await agencyPools.nprNid.query(
-    `SELECT ve.event_id, ve.event_type, ve.uin, ve.event_date, ve.certificate_no,
-            p.full_name, p.date_of_birth, p.date_of_death, p.sex, p.life_status
-     FROM vital_events ve
-     LEFT JOIN persons p ON p.uin = ve.uin
-     WHERE ve.nhip_synced = false
-     ORDER BY ve.id ASC`
-  );
-
-  let queuedCount = 0;
-  let enrolledCount = 0;
-
-  for (const ev of pendingEvents.rows) {
-    if (ev.event_type === "DEATH_REGISTERED") {
-      await agencyPools.nhip.query(
-        `UPDATE members
-         SET coverage_status = 'BILLING_HOLD',
-             hold_reason = 'PENDING_DEATH_VERIFICATION',
-             date_of_death = COALESCE($1, date_of_death),
-             last_npr_sync_at = NOW(),
-             updated_at = NOW()
-         WHERE uin = $2`,
-        [ev.date_of_death ?? ev.event_date, ev.uin]
-      );
-
-      await agencyPools.nhip.query(
-        `INSERT INTO event_review_queue (
-          event_id, uin, event_type, payload, review_status
-        ) VALUES ($1,$2,$3,$4::jsonb,'PENDING_REVIEW')`,
-        [ev.event_id, ev.uin, ev.event_type, JSON.stringify(ev)]
-      );
-      queuedCount += 1;
-    } else if (ev.event_type === "BIRTH_REGISTERED") {
-      const memberNo = `NHIP-${Math.floor(100000 + Math.random() * 900000)}`;
-      await agencyPools.nhip.query(
-        `INSERT INTO members (
-          member_no, uin, full_name, date_of_birth, coverage_status, hold_reason, last_npr_sync_at
-        ) VALUES ($1,$2,$3,$4,'ACTIVE',NULL,NOW())
-        ON CONFLICT (uin) DO UPDATE SET
-          last_npr_sync_at = NOW(),
-          updated_at = NOW()`,
-        [memberNo, ev.uin, ev.full_name ?? `Member ${ev.uin}`, ev.date_of_birth ?? ev.event_date]
-      );
-      enrolledCount += 1;
-    }
-
-    await agencyPools.nprNid.query(
-      `UPDATE vital_events SET nhip_synced = true WHERE event_id = $1`,
-      [ev.event_id]
-    );
+// Makes a change to push, for trying out the NIB and NHIP pages.
+app.post<{ Body: { uin: string; field: (typeof DETAIL_FIELDS)[number]; value: string } }>(
+  "/api/v1/npr/simulate-change",
+  {
+    schema: {
+      body: {
+        type: "object",
+        required: ["uin", "field", "value"],
+        properties: { uin: text, field: { type: "string", enum: DETAIL_FIELDS }, value: text },
+      },
+    },
+  },
+  async (req) => {
+    const { uin, field } = req.body;
+    await changeDetails(agencyPools.nprNid, uin, field, required(req.body.value, "value"));
+    await appendAuditLog({
+      sourceSystem: "NPR",
+      targetSystem: "NPR",
+      action: "SIMULATE_DETAILS_CHANGE",
+      requestId: `${uin}:${crypto.randomUUID()}`,
+      uinOrRef: uin,
+      outcome: "SUCCESS",
+    });
+    return { uin };
   }
-
-  const syncReqId = `SYNC-STEP2-${Date.now()}`;
-  await appendAuditLog({
-    actorRole: "NHIP_SYNC_WORKER",
-    actorId: "NHIP-SYNC-01",
-    sourceSystem: "NPR",
-    targetSystem: "NHIP",
-    action: "SYNC_NPR_VITAL_EVENTS",
-    requestId: syncReqId,
-    uinOrRef: null,
-    outcome: "SUCCESS",
-    details: { syncedEvents: pendingEvents.rows.length, queuedForReview: queuedCount, enrolledBirths: enrolledCount },
-  });
-
-  return {
-    syncedEvents: pendingEvents.rows.length,
-    queuedForReview: queuedCount,
-    enrolledBirths: enrolledCount,
-  };
-} catch (err) {
-  reply.code(500);
-  return {
-    error: err instanceof Error ? err.message : "Failed to sync NPR events to NHIP",
-  };
-}
-});
-
-app.post<{ Body: { queueId?: number; decision?: "APPROVE" | "REJECT" } }>(
-"/api/v1/step2/nhip/review",
-async (req, reply) => {
-  const queueId = Number(req.body?.queueId);
-  const decision = req.body?.decision;
-  if (!queueId || (decision !== "APPROVE" && decision !== "REJECT")) {
-    reply.code(400);
-    return { error: "queueId and decision (APPROVE or REJECT) are required" };
-  }
-
-  const qRes = await agencyPools.nhip.query(
-    `SELECT * FROM event_review_queue WHERE id = $1`,
-    [queueId]
-  );
-  const item = qRes.rows[0];
-  if (!item) {
-    reply.code(404);
-    return { error: `Queue item ${queueId} not found` };
-  }
-
-  if (decision === "APPROVE") {
-    await agencyPools.nhip.query(
-      `UPDATE members
-       SET coverage_status = 'TERMINATED',
-           hold_reason = 'DECEASED_VERIFIED',
-           updated_at = NOW()
-       WHERE uin = $1`,
-      [item.uin]
-    );
-    await agencyPools.nhip.query(
-      `UPDATE event_review_queue
-       SET review_status = 'APPROVED', reviewed_by = 'NHIP-ADJUDICATOR-01', reviewed_at = NOW()
-       WHERE id = $1`,
-      [queueId]
-    );
-  } else {
-    await agencyPools.nhip.query(
-      `UPDATE members
-       SET coverage_status = 'ACTIVE',
-           hold_reason = NULL,
-           updated_at = NOW()
-       WHERE uin = $1`,
-      [item.uin]
-    );
-    await agencyPools.nhip.query(
-      `UPDATE event_review_queue
-       SET review_status = 'REJECTED', reviewed_by = 'NHIP-ADJUDICATOR-01', reviewed_at = NOW()
-       WHERE id = $1`,
-      [queueId]
-    );
-  }
-
-  await appendAuditLog({
-    actorRole: "NHIP_ADJUDICATOR",
-    actorId: "NHIP-ADJUDICATOR-01",
-    sourceSystem: "NHIP",
-    targetSystem: "NHIP",
-    action: decision === "APPROVE" ? "TERMINATE_COVERAGE_DEATH" : "RESTORE_COVERAGE_REJECT_DEATH",
-    requestId: item.event_id,
-    uinOrRef: item.uin,
-    outcome: "SUCCESS",
-    details: { queueId, decision },
-  });
-
-  return { queueId, uin: item.uin, decision };
-}
 );
 
 // The page was called Step 2 at first; old links still work.
@@ -818,7 +700,7 @@ const wrapCode = (code) => String(code).replaceAll("_", "_<wbr>");
 async function syncNhip() {
   try {
     const out = await api("/api/v1/step2/nhip/sync", {});
-    showBanner("Synced " + out.syncedEvents + " event(s), queued " + out.queuedForReview + " for review, enrolled " + out.enrolledBirths);
+    showBanner("Synced " + out.syncedEvents + " event(s), queued " + out.queuedForReview + " for review, enrolled " + out.enrolledBirths + ", updated " + out.updated.length + " member(s)");
     await loadState();
   } catch (e) { showBanner("Error: " + e.message); }
 }

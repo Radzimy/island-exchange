@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { AgencyPools } from "../agencyPools.js";
-import { cardPhoto, enrol, findPerson, issueDigitalId, nidState, refreshCards, type Enrolment } from "../services/nid.js";
+import { enrol, findPerson, issueDigitalId, nidState, refreshCards, type Enrolment } from "../services/nid.js";
 import { nullableText, requiredText, text } from "./agencySchemas.js";
 import { nidPage } from "./nidPage.js";
+import { photoRoute } from "./photoRoute.js";
 
 const enrolmentSchema = {
   type: "object",
@@ -46,11 +47,7 @@ export async function nidRoutes(app: FastifyInstance, opts: { agencyPools: Agenc
     issueDigitalId(pools, req.params.cardNo),
   );
 
-  app.get<{ Params: { cardNo: string } }>("/api/v1/nid/cards/:cardNo/photo", async (req, reply) => {
-    const jpeg = await cardPhoto(pools, req.params.cardNo);
-    reply.type("image/jpeg").header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff");
-    return reply.send(jpeg);
-  });
+  photoRoute(app, pools, "/api/v1/nid", "NID");
 
   app.post("/api/v1/nid/refresh", async () => refreshCards(pools));
 }

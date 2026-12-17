@@ -9,6 +9,13 @@ export const requiredText = (field: string) => ({
   properties: { [field]: text },
 });
 
+/** Making someone a member of the NIB or NHIP. */
+export const memberSchema = {
+  type: "object",
+  required: ["uin", "officerId"],
+  properties: { uin: text, officerId: text },
+};
+
 /** Body of an approval: ApprovalDecision in services/agencyCommon.ts. */
 export const approvalSchema = {
   type: "object",

@@ -7,10 +7,11 @@
   2. **Islander Status** (`ISLANDER_STATUS`): Foreign-born applicants granted Islander Status (requires 1:N ABIS biometric deduplication check from age 12).
   3. **Immigration** (`IMMIGRATION`): Foreigners granted work/residence permits (requires 1:N ABIS biometric deduplication check from age 12 to catch returning workers years later and link to their existing lifelong UIN).
 - **Registry duplicate check:** children under 12 have no biometrics, so the allocator compares their date of birth, name and parents' UINs with everyone in the registry. From age 12, after an ABIS search finds nothing, it compares them with people who have no ABIS result on record. An officer must resolve any possible duplicate (`matched_uin` or `duplicate_review`).
-- **Agency requirements:** Immigration, Islander Status, NIB and NID are described in `docs/agency-databases.md` (repository root), with open questions. Read it before working on any of them.
+- **Agency requirements:** Immigration, Islander Status, NIB, NID and NHIP are described in `docs/agency-databases.md` (repository root), with open questions. Read it before working on any of them.
 
 ## What Has Already Been Done
-- Permits expire, and NID cards and NIB members are refreshed, automatically when the gateway starts and after each midnight in the TCI (`src/services/dailyUpdates.ts`, started from `src/routes/step2.ts`).
+- Built the NHIP page (`src/services/nhip.ts`, `/nhip`) and the same find-by-UIN screen with the NID photo for the NIB; both share `src/routes/memberPage.ts`. Both show changes waiting in the NPR and push them (`src/services/nprUpdates.ts`). Need `db/migrations/011_npr_updates.sql`.
+- Permits expire, and NID cards, NIB members and NHIP members are refreshed, automatically when the gateway starts and after each midnight in the TCI (`src/services/dailyUpdates.ts`, started from `src/routes/step2.ts`).
 - Added `npm run test:agencies` (`src/scripts/test-agencies.ts`), also run by CI. It creates made-up people, so only run it against a disposable database, with `ALLOW_TEST_DATA=1`.
 - Children of Islanders become Islanders when their birth is approved, and get their Islander Status card, NID card and NIB membership once named (`src/services/births.ts`).
 - Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql`, `008_nib.sql`, `009_nid_without_abis.sql` and `010_nid_photos.sql`. The NID finds a person by UIN in the NPR and makes no ABIS search for now.

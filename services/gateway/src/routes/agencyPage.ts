@@ -1,7 +1,7 @@
 import { dateFieldsScript } from "./dateFields.js";
 import { pageStyles } from "./pageStyles.js";
 
-// Shared by the agency pages (Immigration, Islander Status, NID, NIB): layout, helpers, and
+// Shared by the agency pages (Immigration, Islander Status, NID, NIB, NHIP): layout, helpers, and
 // approving or rejecting an application, including possible-duplicate review.
 // Values from the database are only ever inserted with textContent.
 
@@ -56,7 +56,7 @@ ${page.styles}
 </style>
 </head>
 <body>
-<nav><a href="/npr">NPR</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a></nav>
+<nav><a href="/npr">NPR</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a><a href="/nhip">NHIP</a></nav>
 <header>
   <h1>${page.title}</h1>
   <div class="sub">${page.flow}</div>
@@ -90,7 +90,7 @@ function banner(message, isError) {
   $("banner").hidden = false;
 }
 async function api(path, body) {
-  const res = await fetch(API + path, body
+  const res = await fetch(path.startsWith("/") ? path : API + path, body
     ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
     : undefined);
   const data = await res.json();

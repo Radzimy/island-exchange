@@ -258,6 +258,50 @@ export async function recordChildName(
   if (res.rowCount === 0) throw new Error(`UIN ${uin} is not in the population registry`);
 }
 
+export const DETAIL_FIELDS = ["ADDRESS", "SURNAME"] as const;
+
+/**
+ * Simulates a correction to someone's details in the NPR, so that there is a change to
+ * push to the agencies. Deaths, permits and statuses come from their own agencies.
+ */
+export async function changeDetails(
+  nprPool: Pool,
+  uin: string,
+  field: (typeof DETAIL_FIELDS)[number],
+  value: string,
+): Promise<void> {
+  await inTransaction(nprPool, async (client) => {
+    const person = (
+      await client.query<{
+        first_name: string | null;
+        middle_name: string | null;
+        surname: string | null;
+        address: string | null;
+        life_status: string;
+      }>("SELECT first_name, middle_name, surname, address, life_status FROM persons WHERE uin = $1 FOR UPDATE", [uin])
+    ).rows[0];
+    if (!person) throw new AgencyError(404, `${uin}: Not in the population registry`);
+    if (person.life_status === "DECEASED") throw new AgencyError(409, `${uin}: Registered as deceased`);
+    if (value === (field === "ADDRESS" ? person.address : person.surname)) {
+      throw new AgencyError(409, "The NPR already has that value");
+    }
+
+    if (field === "ADDRESS") {
+      await client.query("UPDATE persons SET address = $2, updated_at = NOW() WHERE uin = $1", [uin, value]);
+      return;
+    }
+    if (!person.first_name || !person.surname) {
+      throw new AgencyError(409, `${uin} has no first name and surname in the NPR yet`);
+    }
+    const fullName = fullNameOf({ firstName: person.first_name, middleName: person.middle_name, surname: value });
+    await client.query("UPDATE persons SET surname = $2, full_name = $3, updated_at = NOW() WHERE uin = $1", [
+      uin,
+      value,
+      fullName,
+    ]);
+  });
+}
+
 /** Records the end of Islander Status and puts back the earlier citizenship. Safe to repeat. */
 export async function recordIslanderEnded(
   nprPool: Pool,
