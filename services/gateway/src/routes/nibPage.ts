@@ -1,23 +1,26 @@
 import { agencyPage } from "./agencyPage.js";
+import { columnWidths } from "./pageStyles.js";
 
 export const nibPage = agencyPage({
   title: "National Insurance Board",
   flow: "NID card verified → details taken from the National Population Registry → member",
   apiBase: "/api/v1/nib/",
+  layout: "stacked",
+  styles: columnWidths("members", [11, 13, 17, 8, 5, 12, 15, 9]),
   body: `<div class="card">
   <h2>Register a member</h2>
-  <form id="member-form">
+  <div class="scroll"><form id="member-form">
     <label>NID card no.<input name="nidCardNo" required /></label>
     <label>Date of birth<input name="dateOfBirth" data-date required /></label>
     <label>Officer ID<input name="officerId" required /></label>
     <button>Verify and register</button>
-  </form>
+  </form></div>
 </div>
 
 <div class="card">
   <h2>Members</h2>
-  <p><button id="refresh">Update members from the NPR</button></p>
-  <table id="members"></table>
+  <p class="tools"><button id="refresh">Update members from the NPR</button></p>
+  <div class="scroll"><table id="members"></table></div>
 </div>`,
   script: `async function load() {
   try {

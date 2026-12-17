@@ -1,12 +1,19 @@
 import { agencyPage } from "./agencyPage.js";
+import { columnWidths } from "./pageStyles.js";
 
 export const immigrationPage = agencyPage({
   title: "Immigration Department",
   flow: "Permit applications → permit → National Population Registry",
   apiBase: "/api/v1/immigration/",
+  layout: "quarters",
+  styles: [
+    columnWidths("applications", [14.5, 10.5, 10.5, 15, 12.5, 12.5, 12.5]),
+    columnWidths("permits", [14.5, 16.5, 18, 11.5, 12.5, 14.5]),
+    columnWidths("events", [16, 16.5, 14, 12.5, 13, 15.5]),
+  ].join("\n"),
   body: `<div class="card">
   <h2>New permit application</h2>
-  <form id="new-form">
+  <div class="scroll"><form id="new-form">
     <label>Permit type<select name="permitType"><option value="WORK">Work</option><option value="ENDORSEE">Endorsee (family)</option><option value="HOME_OWNER">Home Owner</option></select></label>
     <label id="sponsor-field" hidden>Sponsor's work permit no.<input name="sponsorPermitNo" /></label>
     <label>First name<input name="firstName" required /></label>
@@ -23,16 +30,16 @@ export const immigrationPage = agencyPage({
     <label>Valid from<input name="validFrom" data-date required /></label>
     <label>Valid until<input name="validUntil" data-date required /></label>
     <button>Submit application</button>
-  </form>
+  </form></div>
 </div>
 
-<div class="card"><h2>Applications</h2><table id="applications"></table></div>
+<div class="card"><h2>Applications</h2><div class="scroll"><table id="applications"></table></div></div>
 <div class="card">
   <h2>Permits</h2>
-  <p><button id="expire">Cancel expired permits</button></p>
-  <table id="permits"></table>
+  <p class="tools"><button id="expire">Cancel expired permits</button></p>
+  <div class="scroll"><table id="permits"></table></div>
 </div>
-<div class="card"><h2>Sent to the NPR</h2><table id="events"></table></div>
+<div class="card"><h2>Sent to the NPR</h2><div class="scroll"><table id="events"></table></div></div>
 
 <dialog id="renew-dialog">
   <h2 id="renew-title"></h2>
@@ -53,8 +60,8 @@ export const immigrationPage = agencyPage({
       a.application_no, a.application_type, a.permit_type, nameOf(a), a.date_of_birth, a.valid_until, a.status,
       a.status === "SUBMITTED" ? [button("Approve", () => openApprove(a)), button("Reject", () => reject(a), true)] : "",
     ]));
-    table("permits", ["Permit", "UIN", "Name", "Type", "Valid from", "Valid until", "Status", ""], s.permits.map((p) => [
-      p.permit_no, p.uin, nameOf(p), p.permit_type, p.valid_from, p.valid_until, p.status,
+    table("permits", ["Permit", "UIN", "Name", "Type", "Valid from, until", "Status", ""], s.permits.map((p) => [
+      p.permit_no, p.uin, nameOf(p), p.permit_type, lines(p.valid_from, p.valid_until), p.status,
       [
         ...(p.status === "ACTIVE" || p.status === "EXPIRED" ? [button("Renew", () => openRenew(p))] : []),
         ...(p.status === "ACTIVE" ? [button("Withdraw", () => withdraw(p), true)] : []),
