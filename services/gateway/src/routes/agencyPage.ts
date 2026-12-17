@@ -19,6 +19,8 @@ export function agencyPage(page: {
   /** Column widths for the page's tables, from columnWidths(). */
   styles: string;
   body: string;
+  /** Pop-ups that must sit outside the cards, such as one that is printed. */
+  dialogs?: string;
   script: string;
 }): string {
   return `<!doctype html>
@@ -64,6 +66,7 @@ ${page.styles}
 <main class="grid ${page.layout}">
 ${page.body}
 </main>
+${page.dialogs ?? ""}
 
 <dialog id="approve-dialog">
   <h2 id="approve-title"></h2>

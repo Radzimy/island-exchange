@@ -158,7 +158,8 @@ const SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS person_agency_links_uin_idx ON person_agency_links (uin);
 
-  -- People whose face and fingerprints the NID has enrolled, so ABIS can find them.
+  -- People ABIS can find because of an NID enrolment. No rows are added while the NID
+  -- makes no ABIS search.
   CREATE TABLE IF NOT EXISTS person_biometrics (
     uin             TEXT PRIMARY KEY REFERENCES persons(uin),
     abis_search_ref TEXT NOT NULL,

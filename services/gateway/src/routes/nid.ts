@@ -1,22 +1,18 @@
 import type { FastifyInstance } from "fastify";
 import type { AgencyPools } from "../agencyPools.js";
-import { enrol, issueDigitalId, nidState, refreshCards, type Enrolment } from "../services/nid.js";
-import { nullableText, text } from "./agencySchemas.js";
+import { cardPhoto, enrol, findPerson, issueDigitalId, nidState, refreshCards, type Enrolment } from "../services/nid.js";
+import { nullableText, requiredText, text } from "./agencySchemas.js";
 import { nidPage } from "./nidPage.js";
 
 const enrolmentSchema = {
   type: "object",
-  required: ["uin", "firstName", "surname", "dateOfBirth", "officerId"],
+  required: ["uin", "officerId"],
   properties: {
     uin: text,
-    firstName: text,
-    surname: text,
-    dateOfBirth: text,
     officerId: text,
-    faceRef: nullableText,
+    // The page sends about 50 KB; this allows up to 500 KB.
+    photo: { type: ["string", "null"], maxLength: 700_000 },
     fingerprintRef: nullableText,
-    abisSearchRef: nullableText,
-    abisMatchedUin: nullableText,
     replaceReason: nullableText,
   },
 };
@@ -31,6 +27,11 @@ export async function nidRoutes(app: FastifyInstance, opts: { agencyPools: Agenc
 
   app.get("/api/v1/nid/state", async () => nidState(pools));
 
+  // A POST, so the UIN stays out of addresses and logs.
+  app.post<{ Body: { uin: string } }>("/api/v1/nid/lookup", { schema: { body: requiredText("uin") } }, async (req) =>
+    findPerson(pools, req.body.uin),
+  );
+
   app.post<{ Body: Enrolment }>(
     "/api/v1/nid/cards",
     { schema: { body: enrolmentSchema } },
@@ -44,6 +45,12 @@ export async function nidRoutes(app: FastifyInstance, opts: { agencyPools: Agenc
   app.post<{ Params: { cardNo: string } }>("/api/v1/nid/cards/:cardNo/digital-id", async (req) =>
     issueDigitalId(pools, req.params.cardNo),
   );
+
+  app.get<{ Params: { cardNo: string } }>("/api/v1/nid/cards/:cardNo/photo", async (req, reply) => {
+    const jpeg = await cardPhoto(pools, req.params.cardNo);
+    reply.type("image/jpeg").header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff");
+    return reply.send(jpeg);
+  });
 
   app.post("/api/v1/nid/refresh", async () => refreshCards(pools));
 }

@@ -713,7 +713,7 @@ ${columnWidths("audit-box", [28, 25, 26])}
 <body>
 <header>
   <h1>National Population Registry (NPR)</h1>
-  <div class="sub">Hospital HMS → Island Exchange → Civil Registry → NPR → NHIP</div>
+  <div class="sub">Hospital HMS → Civil Registry → NPR → NHIP</div>
 </header>
 <div id="banner"></div>
 <div class="grid">

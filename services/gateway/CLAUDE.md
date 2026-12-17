@@ -13,7 +13,7 @@
 - Permits expire, and NID cards and NIB members are refreshed, automatically when the gateway starts and after each midnight in the TCI (`src/services/dailyUpdates.ts`, started from `src/routes/step2.ts`).
 - Added `npm run test:agencies` (`src/scripts/test-agencies.ts`), also run by CI. It creates made-up people, so only run it against a disposable database, with `ALLOW_TEST_DATA=1`.
 - Children of Islanders become Islanders when their birth is approved, and get their Islander Status card, NID card and NIB membership once named (`src/services/births.ts`).
-- Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql` and `008_nib.sql`.
+- Built NID cards (`src/services/nid.ts`, `/nid`) and NIB membership (`src/services/nib.ts`, `/nib`). Both read the NPR through `src/services/nprPerson.ts`. Need `db/migrations/007_nid.sql`, `008_nib.sql`, `009_nid_without_abis.sql` and `010_nid_photos.sql`. The NID finds a person by UIN in the NPR and makes no ABIS search for now.
 - Built Islander Status (birth, descent and family Grant applications, approval, cards, revoking or giving up status) in `src/services/islanderStatus.ts`, with a page at `/islander-status`. Needs `db/migrations/006_islander_status.sql`, after `005`.
 - Built Immigration (applications, approval, renewal, expiry, withdrawal) in `src/services/immigration.ts`, with NPR updates in `src/services/nprResidency.ts` and a page at `/immigration`. Needs `db/migrations/005_immigration.sql`.
 - Renamed the Step 2 page to NPR: it is at `/npr`, and `/step2` redirects there. The API paths (`/api/v1/step2/...`) and `src/routes/step2.ts` keep the old name.
