@@ -83,15 +83,23 @@ export async function recordPermitChange(
     if (seen.rows.length > 0) return;
 
     const issued = eventType === "PERMIT_GRANTED" || eventType === "PERMIT_RENEWED";
+    let details = person.details;
     if (issued) {
       if (person.islander_status === "ISLANDER") {
         throw new AgencyError(409, `${record.uin} has Islander Status and does not need a permit`);
       }
-      await client.query(
+      // A name or marital status the Civil Registry has registered is not overwritten.
+      const updated = await client.query<{ details: Partial<ImmigrationRecord> }>(
         `UPDATE persons
-            SET full_name = $2, first_name = $3, middle_name = $4, surname = $5,
-                sex = $6, citizenship = $7, marital_status = $8, address = $9, updated_at = NOW()
-          WHERE uin = $1`,
+            SET full_name = CASE WHEN name_registered THEN full_name ELSE $2 END,
+                first_name = CASE WHEN name_registered THEN first_name ELSE $3 END,
+                middle_name = CASE WHEN name_registered THEN middle_name ELSE $4 END,
+                surname = CASE WHEN name_registered THEN surname ELSE $5 END,
+                marital_status = CASE WHEN marital_status_registered THEN marital_status ELSE $8 END,
+                sex = $6, citizenship = $7, address = $9, updated_at = NOW()
+          WHERE uin = $1
+      RETURNING json_build_object('firstName', first_name, 'middleName', middle_name, 'surname', surname,
+                                  'maritalStatus', marital_status) AS details`,
         [
           record.uin,
           fullNameOf(record),
@@ -104,6 +112,7 @@ export async function recordPermitChange(
           record.address,
         ],
       );
+      details = updated.rows[0]!.details;
     }
 
     await client.query(
@@ -129,7 +138,7 @@ export async function recordPermitChange(
         record.uin,
         record.permitNo,
         change.effectiveDate,
-        JSON.stringify({ ...record, ...(issued ? {} : person.details), lifeStatus: person.life_status }),
+        JSON.stringify({ ...record, ...details, lifeStatus: person.life_status }),
       ],
     );
   });
@@ -147,15 +156,19 @@ export async function recordIslanderGranted(
   effectiveDate: string,
 ): Promise<void> {
   await inTransaction(nprPool, async (client) => {
-    const updated = await client.query(
+    const updated = await client.query<{ details: Partial<IslanderRecord> }>(
       `UPDATE persons
-          SET full_name = $2, first_name = $3, middle_name = $4, surname = $5,
+          SET full_name = CASE WHEN name_registered THEN full_name ELSE $2 END,
+              first_name = CASE WHEN name_registered THEN first_name ELSE $3 END,
+              middle_name = CASE WHEN name_registered THEN middle_name ELSE $4 END,
+              surname = CASE WHEN name_registered THEN surname ELSE $5 END,
               sex = $6, address = $7, updated_at = NOW(),
               prior_citizenship = CASE WHEN islander_status = 'ISLANDER' THEN prior_citizenship
                                        ELSE citizenship END,
               citizenship = $8,
               islander_status = 'ISLANDER'
-        WHERE uin = $1`,
+        WHERE uin = $1
+    RETURNING json_build_object('firstName', first_name, 'middleName', middle_name, 'surname', surname) AS details`,
       [
         record.uin,
         fullNameOf(record),
@@ -170,6 +183,7 @@ export async function recordIslanderGranted(
     if (updated.rowCount === 0) throw new Error(`UIN ${record.uin} is not in the population registry`);
     await insertIslanderEvent(client, "GRANTED", cardNo, record.uin, effectiveDate, {
       ...record,
+      ...updated.rows[0]!.details,
       islanderStatus: "ISLANDER",
       citizenship: TCI_CITIZENSHIP,
     });
@@ -182,10 +196,11 @@ export interface IslanderParent {
   address: string | null;
 }
 
-/** The mother or father, if they were an Islander on the child's date of birth. */
+/** The first of these parents who was an Islander on a date: of the child's birth, or adoption. */
 export async function findIslanderParent(
   nprPool: Pool,
-  birth: { mother_uin: string | null; father_uin: string | null; date_of_birth: string },
+  parentUins: (string | null)[],
+  onDate: string,
 ): Promise<IslanderParent | null> {
   // Births can be registered before the Islander Status tables are set up.
   const ready = await nprPool.query<{ ok: boolean }>("SELECT to_regclass('residency_events') IS NOT NULL AS ok");
@@ -196,35 +211,36 @@ export async function findIslanderParent(
        FROM persons p
        JOIN LATERAL (
          SELECT event_type FROM residency_events
-          WHERE uin = p.uin AND event_type LIKE 'ISLANDER_STATUS_%' AND effective_date <= $3
+          WHERE uin = p.uin AND event_type LIKE 'ISLANDER_STATUS_%' AND effective_date <= $2
           ORDER BY effective_date DESC, id DESC
           LIMIT 1
        ) latest ON latest.event_type = 'ISLANDER_STATUS_GRANTED'
-      WHERE p.uin IN ($1, $2)
-      ORDER BY (p.uin = $1) DESC
+      WHERE p.uin = ANY($1::text[])
+      ORDER BY array_position($1::text[], p.uin)
       LIMIT 1`,
-    [birth.mother_uin, birth.father_uin, birth.date_of_birth],
+    [parentUins, onDate],
   );
   return res.rows[0] ?? null;
 }
 
 /**
- * Makes a child an Islander from their date of birth. Safe to repeat, and leaves alone
- * a status that has since ended. Returns whether the child is an Islander now.
+ * Makes a child an Islander through a parent, from their birth or adoption. Safe to repeat.
+ * A status that has ended can be acquired again by adoption, but not by birth. Returns
+ * whether the child is an Islander now.
  */
-export async function recordIslanderAtBirth(
+export async function recordIslanderThroughParent(
   nprPool: Pool,
-  uin: string,
-  dateOfBirth: string,
-  address: string | null,
+  child: { uin: string; by: "BIRTH" | "ADOPTION"; eventRef: string; effectiveDate: string; address: string | null },
 ): Promise<boolean> {
+  const { uin } = child;
   return inTransaction(nprPool, async (client) => {
     const granted = await client.query(
       `UPDATE persons
           SET islander_status = 'ISLANDER', prior_citizenship = citizenship, citizenship = $2,
               address = COALESCE(address, $3), updated_at = NOW()
-        WHERE uin = $1 AND islander_status IS NULL`,
-      [uin, TCI_CITIZENSHIP, address],
+        WHERE uin = $1
+          AND (islander_status IS NULL OR ($4 AND islander_status <> 'ISLANDER'))`,
+      [uin, TCI_CITIZENSHIP, child.address, child.by === "ADOPTION"],
     );
     const person = (
       await client.query<{ islander_status: string | null; details: object }>(
@@ -238,7 +254,7 @@ export async function recordIslanderAtBirth(
     ).rows[0];
     if (!person) throw new Error(`UIN ${uin} is not in the population registry`);
     if (granted.rowCount === 1) {
-      await insertIslanderEvent(client, "GRANTED", `BIRTH-${uin}`, uin, dateOfBirth, person.details);
+      await insertIslanderEvent(client, "GRANTED", child.eventRef, uin, child.effectiveDate, person.details);
     }
     return person.islander_status === "ISLANDER";
   });

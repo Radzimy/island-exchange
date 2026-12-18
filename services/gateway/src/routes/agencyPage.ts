@@ -1,7 +1,7 @@
 import { dateFieldsScript } from "./dateFields.js";
 import { pageStyles } from "./pageStyles.js";
 
-// Shared by the agency pages (Immigration, Islander Status, NID, NIB, NHIP): layout, helpers, and
+// Shared by the agency pages (Civil Registry, Immigration, Islander Status, NID, NIB, NHIP): layout, helpers, and
 // approving or rejecting an application, including possible-duplicate review.
 // Values from the database are only ever inserted with textContent.
 
@@ -19,6 +19,8 @@ export function agencyPage(page: {
   /** Column widths for the page's tables, from columnWidths(). */
   styles: string;
   body: string;
+  /** Shown above the cards, such as what is waiting for a decision. */
+  notice?: string;
   /** Pop-ups that must sit outside the cards, such as one that is printed. */
   dialogs?: string;
   script: string;
@@ -56,12 +58,13 @@ ${page.styles}
 </style>
 </head>
 <body>
-<nav><a href="/npr">NPR</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a><a href="/nhip">NHIP</a></nav>
+<nav><a href="/npr">NPR</a><a href="/civil-registry">Civil Registry</a><a href="/immigration">Immigration</a><a href="/islander-status">Islander Status</a><a href="/nid">NID</a><a href="/nib">NIB</a><a href="/nhip">NHIP</a><a href="/portal">Public portal</a></nav>
 <header>
   <h1>${page.title}</h1>
   <div class="sub">${page.flow}</div>
 </header>
 <div id="banner" role="status" hidden></div>
+${page.notice ?? ""}
 
 <main class="grid ${page.layout}">
 ${page.body}
@@ -74,6 +77,7 @@ ${page.dialogs ?? ""}
     <label>Officer ID<input name="officerId" required /></label>
     <label class="new-only">ABIS search reference<input name="abisSearchRef" placeholder="Required from age 12" /></label>
     <label class="new-only">Existing UIN (if matched)<input name="matchedUin" /></label>
+    <label id="relationship-proof">Marriage or birth certificate no.<input name="relationshipCertificateNo" placeholder="Proves the relationship" /></label>
     <div id="candidates" class="full" hidden></div>
     <p id="approve-error" class="warn full" hidden></p>
     <div class="full"><button>Approve</button><button type="button" class="secondary" data-close>Cancel</button></div>
@@ -139,10 +143,12 @@ function openApprove(a) {
   $("approve-form").reset();
   // A renewal or family grant already has its UIN, so it needs no identity check.
   document.querySelectorAll(".new-only").forEach((el) => { el.hidden = a.application_type === "RENEWAL" || a.qualifying_route === "GRANT"; });
+  // Only an endorsee who is the sponsor's spouse or child has a relationship to prove.
+  $("relationship-proof").hidden = a.sponsor_relationship !== "SPOUSE" && a.sponsor_relationship !== "CHILD";
   $("candidates").hidden = true; $("approve-error").hidden = true;
   $("approve-dialog").showModal();
 }
-function showCandidates(list) {
+function showCandidates(list, target = "candidates") {
   const items = list.map((c) => {
     const label = document.createElement("label");
     const box = document.createElement("input");
@@ -152,8 +158,8 @@ function showCandidates(list) {
     label.append(line);
     return label;
   });
-  $("candidates").replaceChildren(...items);
-  $("candidates").hidden = false;
+  $(target).replaceChildren(...items);
+  $(target).hidden = false;
 }
 $("approve-form").onsubmit = async (ev) => {
   ev.preventDefault();

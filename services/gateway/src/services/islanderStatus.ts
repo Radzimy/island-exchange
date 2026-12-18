@@ -12,7 +12,8 @@ import {
   type ApprovalDecision,
 } from "./agencyCommon.js";
 import { findPermitFamily, supersedePermits } from "./immigration.js";
-import { findIslanderParent, fullNameOf, recordIslanderEnded, recordIslanderGranted } from "./nprResidency.js";
+import { fullNameOf, recordIslanderEnded, recordIslanderGranted } from "./nprResidency.js";
+import { recordParents } from "./relationships.js";
 import { allocateUin, isCalendarDate, todayInTci } from "./uinAllocator.js";
 
 /** Routes a person applies by alone. Families with permits apply by Grant. */
@@ -38,7 +39,7 @@ export interface IslanderApplication {
 
 interface ApplicationRow {
   application_no: string;
-  qualifying_route: (typeof QUALIFYING_ROUTES)[number] | "GRANT";
+  qualifying_route: (typeof QUALIFYING_ROUTES)[number] | "GRANT" | "ADOPTION";
   family_ref: string | null;
   first_name: string;
   middle_name: string | null;
@@ -265,6 +266,16 @@ export async function approveIslanderApplication(
             application.qualifying_route === "BORN_IN_TCI" ? application.date_of_birth : todayInTci(),
           );
           await audit("ISLANDER_STATUS_GRANTED", cardNo, uin);
+          await recordParents(
+            pools,
+            {
+              uin,
+              dateOfBirth: application.date_of_birth,
+              motherUin: application.mother_uin,
+              fatherUin: application.father_uin,
+            },
+            { evidence: "DECLARED", agency: "ISLANDER_STATUS", ref: application.application_no, officerId },
+          );
         }
       },
     );
@@ -274,18 +285,28 @@ export async function approveIslanderApplication(
   });
 }
 
+export interface ChildOfIslander {
+  uin: string;
+  route: "BORN_IN_TCI" | "ADOPTION";
+  dateOfBirth: string;
+  motherUin: string | null;
+  fatherUin: string | null;
+  /** The parent the status comes from. */
+  parentName: string | null;
+  birthCertificateNo: string;
+}
+
 /**
- * Issues the card of a named child who is an Islander by birth, with no application
- * needed, and ends any permit they hold. Returns the card they have already, if any.
+ * Issues the card of a named child who is an Islander by birth or adoption, with no
+ * application needed, and ends any permit they hold. A card they have already is kept,
+ * with their current name.
  */
-export async function issueCardFromBirth(
+export async function issueCardToChild(
   pools: AgencyPools,
-  birth: { child_uin: string; mother_uin: string | null; father_uin: string | null; date_of_birth: string },
-  certificateNo: string,
+  islander: ChildOfIslander,
   officerId: string,
 ): Promise<string> {
-  const uin = birth.child_uin;
-  const parent = await findIslanderParent(pools.nprNid, birth);
+  const { uin } = islander;
   const child = (
     await pools.nprNid.query<{
       first_name: string;
@@ -302,7 +323,7 @@ export async function issueCardFromBirth(
       [uin],
     );
     if (held.rows[0]) {
-      // An earlier attempt to name the child may have used another spelling.
+      // An adoption changes the name, and an earlier attempt may have used another spelling.
       await client.query(
         "UPDATE islander_status_applications SET first_name = $2, middle_name = $3, surname = $4 WHERE card_no = $1",
         [held.rows[0].card_no, child.first_name, child.middle_name, child.surname],
@@ -317,7 +338,7 @@ export async function issueCardFromBirth(
          id, application_no, qualifying_route, first_name, middle_name, surname, sex, date_of_birth,
          address, mother_uin, father_uin, relative_name, relative_relation, birth_certificate_no,
          status, uin, card_no, card_status, decided_by, decided_at
-       ) VALUES ($1,$2,'BORN_IN_TCI',$3,$4,$5,$6,$7,$8,$9,$10,$11,'PARENT',$12,
+       ) VALUES ($1,$2,$16,$3,$4,$5,$6,$7,$8,$9,$10,$11,'PARENT',$12,
                  'APPROVED',$13,$14,'ACTIVE',$15,NOW())`,
       [
         id,
@@ -326,15 +347,16 @@ export async function issueCardFromBirth(
         child.middle_name,
         child.surname,
         child.sex ?? "U",
-        birth.date_of_birth,
+        islander.dateOfBirth,
         child.address ?? "Not recorded",
-        birth.mother_uin,
-        birth.father_uin,
-        parent?.full_name ?? "Not recorded",
-        certificateNo,
+        islander.motherUin,
+        islander.fatherUin,
+        islander.parentName ?? "Not recorded",
+        islander.birthCertificateNo,
         uin,
         cardNo,
         officerId,
+        islander.route,
       ],
     );
     await supersedePermits(pools, { uins: [uin], applicationNo, permitsRequired: false }, () =>

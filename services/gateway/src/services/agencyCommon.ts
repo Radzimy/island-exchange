@@ -3,7 +3,7 @@ import type { AgencyPools } from "../agencyPools.js";
 /** A request an agency service refuses; routes return it as { error } with this status. */
 export class AgencyError extends Error {
   constructor(
-    readonly statusCode: 400 | 404 | 409,
+    readonly statusCode: 400 | 401 | 403 | 404 | 409 | 429,
     message: string,
   ) {
     super(message);

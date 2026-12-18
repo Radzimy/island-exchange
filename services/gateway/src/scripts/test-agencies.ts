@@ -1,6 +1,6 @@
-// End-to-end tests for UIN allocation, Immigration, Islander Status, births, NID, NIB,
-// NHIP and the daily updates, run against a live gateway. They create made-up people and
-// briefly rename tables to simulate failures, so they only run where ALLOW_TEST_DATA=1
+// End-to-end tests for UIN allocation, Immigration, Islander Status, births,
+// relationships, the portal, marriage, divorce, adoption, NID, NIB, NHIP and the daily updates, run against a live gateway. They
+// create made-up people and briefly rename tables to simulate failures, so they only run where ALLOW_TEST_DATA=1
 // says that the database is disposable. Each run uses its own names, so it can be repeated.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -125,12 +125,18 @@ async function permit(who: Person, details: object = {}): Promise<Permit> {
   return { who, uin, permitNo };
 }
 
-const endorsee = (sponsor: Permit, dateOfBirth: string = CHILD) =>
-  permit(newPerson(dateOfBirth), { permitType: "ENDORSEE", sponsorPermitNo: sponsor.permitNo });
+const asEndorsee = (sponsor: Permit, sponsorRelationship: "SPOUSE" | "CHILD" | "OTHER") => ({
+  permitType: "ENDORSEE",
+  sponsorPermitNo: sponsor.permitNo,
+  sponsorRelationship,
+});
+
+const endorsee = (sponsor: Permit, dateOfBirth: string = CHILD, relationship: "SPOUSE" | "CHILD" = "CHILD") =>
+  permit(newPerson(dateOfBirth), asEndorsee(sponsor, relationship));
 
 async function workerWithFamily() {
   const worker = await permit(newPerson(ADULT));
-  return { worker, spouse: await endorsee(worker, inYears(-33)), child: await endorsee(worker) };
+  return { worker, spouse: await endorsee(worker, inYears(-33), "SPOUSE"), child: await endorsee(worker) };
 }
 
 const submitIslander = (who: Person, route: "BORN_IN_TCI" | "DESCENT") =>
@@ -220,6 +226,16 @@ async function death({ uin }: { uin: string }) {
   await ok(post("step2/civil/approve", { requestId }));
 }
 
+/** A person's family as the NPR shows it, as "RELATION UIN EVIDENCE" with any problem after it. */
+async function family(uin: string): Promise<string[]> {
+  const { relationships } = await ok(post("npr/relationships/lookup", { uin }));
+  return relationships
+    .map((r: any) =>
+      [r.relation, r.uin, r.evidence, ...(r.needsReview ? ["REVIEW"] : []), ...(r.endDate ? ["ENDED"] : [])].join(" "),
+    )
+    .sort();
+}
+
 const deathReview = async (uin: string): Promise<number> =>
   (await rows(pools.nhip, "SELECT id FROM event_review_queue WHERE uin = $1", uin))[0].id;
 
@@ -232,6 +248,147 @@ function recordingLog() {
   const log: DailyLog = { info: () => {}, error: (_details, message) => errors.push(message) };
   return { log, errors };
 }
+
+// --- Marriage, divorce and adoption -----------------------------------------
+
+const PASSWORD = "correct-horse-battery";
+const registry = (path: string, body: object = {}) =>
+  post(`civil-registry/${path}`, { officerId: "CR-TEST", ...body });
+
+/** Someone logged in to the portal. */
+interface PortalUser {
+  email: string;
+  post(path: string, body?: object): Promise<Result>;
+  get(path: string): Promise<Result>;
+}
+
+async function portalLogin(email: string): Promise<PortalUser> {
+  const res = await fetch(`${BASE_URL}/api/v1/portal/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password: PASSWORD }),
+  });
+  assert.equal(res.status, 200, await res.text());
+  const setCookie = res.headers.get("set-cookie")!;
+  assert.match(setCookie, /HttpOnly; SameSite=Strict/);
+  const cookie = setCookie.split(";")[0]!;
+  const send = async (path: string, init: RequestInit): Promise<Result> => {
+    const reply = await fetch(`${BASE_URL}/api/v1/portal/${path}`, {
+      ...init,
+      headers: { cookie, ...(init.body ? { "content-type": "application/json" } : {}) },
+    });
+    const content = await reply.text();
+    return { status: reply.status, body: content.startsWith("<") ? content : JSON.parse(content) };
+  };
+  return {
+    email,
+    post: (path, body = {}) => send(path, { method: "POST", body: JSON.stringify(body) }),
+    get: (path) => send(path, {}),
+  };
+}
+
+async function portalUser(accountType: "COUPLE" | "MARRIAGE_OFFICER" | "REGISTRAR", approve = true): Promise<PortalUser> {
+  const email = `${unique("user")}@example.test`.toLowerCase();
+  const isOfficer = accountType !== "COUPLE";
+  await ok(
+    post("portal/accounts", {
+      accountType,
+      fullName: "Portal Tester",
+      email,
+      password: PASSWORD,
+      ...(isOfficer ? { authorisationNo: unique("AUTH") } : {}),
+    }),
+  );
+  if (isOfficer && approve) {
+    const [{ id }] = await rows(pools.portal, "SELECT id FROM accounts WHERE email = $1", email);
+    await ok(registry(`accounts/${id}/approve`));
+  }
+  return portalLogin(email);
+}
+
+/** An Islander with an NID card and digital ID, as the portal's card reader would send them. */
+async function cardHolder(sex: "F" | "M") {
+  const holder = await islander("DESCENT", { ...newPerson(ADULT), sex });
+  const { cardNo, digitalId } = await ok(enrol(holder, biometrics()));
+  return { ...holder, cardNo, party: { method: "DIGITAL_ID", cardNo, digitalId } };
+}
+
+const visitor = () => ({
+  method: "MANUAL",
+  identityDocumentNo: unique("PASSPORT"),
+  firstName: unique("Visitor"),
+  surname: "Abroad",
+  dateOfBirth: ADULT,
+  sex: "M",
+  nationality: "Canadian",
+  maritalStatus: "SINGLE",
+  freeToMarryDocNo: unique("AFFIDAVIT"),
+});
+
+const resident = (who: { uin: string }, dateOfBirth = ADULT) => ({
+  method: "MANUAL",
+  identityDocumentNo: unique("DOC"),
+  uin: who.uin,
+  dateOfBirth,
+});
+
+const ceremony = () => ({
+  marriageDate: today,
+  marriagePlace: "Grace Bay",
+  witnessOne: "First Witness",
+  witnessTwo: "Second Witness",
+});
+
+/** Takes a couple from the application to a marriage record waiting for the registrar. */
+async function solemnize(officer: PortalUser, parties: object[]) {
+  const contactEmail = `${unique("couple")}@example.test`.toLowerCase();
+  const { applicationNo } = await ok(officer.post("marriage-applications", { parties, contactEmail }));
+  const { licenceNo } = await ok(registry(`marriage-applications/${applicationNo}/issue-licence`));
+  await ok(officer.post(`licences/${licenceNo}/marriage-record`, ceremony()));
+  return { applicationNo, licenceNo, contactEmail };
+}
+
+async function marry(officer: PortalUser, parties: object[]) {
+  const record = await solemnize(officer, parties);
+  const registered = await ok(registry(`marriage-applications/${record.applicationNo}/register`));
+  return { ...record, certificateNo: registered.certificateNo as string };
+}
+
+const decree = (details: object) =>
+  registry("divorces", { decreeNo: unique("FD"), court: "Supreme Court", decreeDate: today, ...details });
+
+const maritalStatus = async (uin: string): Promise<string | null> => (await person(uin)).marital_status;
+
+/** The once-off code last emailed for a certificate. */
+async function codeFor(certificateNo: string): Promise<string> {
+  const [email] = await rows(
+    pools.civilRegistry,
+    "SELECT body FROM simulated_emails WHERE body LIKE '%' || $1 || '%' ORDER BY id DESC LIMIT 1",
+    certificateNo,
+  );
+  return /code: (\S+)/.exec(email.body)![1]!;
+}
+
+const viewCertificate = async (certificateNo: string): Promise<string> =>
+  (await fetch(`${BASE_URL}/api/v1/civil-registry/certificates/${certificateNo}`)).text();
+
+const asParent = (who: { uin: string }, adopting = true) => ({
+  uin: who.uin,
+  identityDocumentNo: unique("PASSPORT"),
+  adopting,
+});
+
+const adopt = (child: object, parents: object[], details: object = {}) =>
+  registry("adoptions", {
+    decreeNo: unique("AO"),
+    court: "Supreme Court",
+    decreeDate: today,
+    firstName: "Newname",
+    surname: "Adopted",
+    parents,
+    child,
+    ...details,
+  });
 
 // --- Tests ------------------------------------------------------------------
 
@@ -303,7 +460,7 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
 
     "an endorsee needs an active sponsor and can't outlast their permit": async () => {
       const worker = await permit(newPerson(ADULT));
-      const submit = (details: object) => submitPermit(newPerson(CHILD), { permitType: "ENDORSEE", ...details });
+      const submit = (details: object) => submitPermit(newPerson(CHILD), { permitType: "ENDORSEE", sponsorRelationship: "CHILD", ...details });
       await refused(submit({}), 400, /sponsorPermitNo is required/);
       await refused(submit({ sponsorPermitNo: "WP-NONE" }), 409, /active work permit/);
       await refused(submit({ sponsorPermitNo: worker.permitNo, validUntil: inYears(2) }), 409, /cannot outlast/);
@@ -474,8 +631,7 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
 
       const { applicationNo } = await ok(
         submitPermit(who, {
-          permitType: "ENDORSEE",
-          sponsorPermitNo: worker.permitNo,
+          ...asEndorsee(worker, "CHILD"),
           birthCertificateNo: child.certificateNo,
         }),
       );
@@ -503,6 +659,573 @@ const tests: Record<string, Record<string, () => Promise<void>>> = {
       assert.equal(named.nidCardNo, null);
       assert.equal(named.nibMemberNo, null);
       await ok(enrol(child, biometrics()));
+    },
+  },
+
+  Relationships: {
+    "an approved birth links the child to both parents, with the certificate": async () => {
+      const [mother, father] = [await islander(), await permit({ ...newPerson(ADULT), sex: "M" })];
+      const child = await birth({ motherUin: mother.uin, fatherUin: father.uin });
+      assert.deepEqual(await family(child.uin), [
+        `FATHER ${father.uin} CIVIL_REGISTRY`,
+        `MOTHER ${mother.uin} CIVIL_REGISTRY`,
+      ]);
+      assert.deepEqual(await family(mother.uin), [`DAUGHTER ${child.uin} CIVIL_REGISTRY`]);
+      const { relationships } = await ok(post("npr/relationships/lookup", { uin: child.uin }));
+      for (const r of relationships) {
+        assert.equal(r.certificateNo, child.certificateNo);
+        assert.equal(r.startDate, today);
+      }
+    },
+
+    "a birth approval that fails can be retried, and ends with the certificate issued": async () => {
+      const mother = await islander();
+      const { hospitalReturnNo } = await ok(
+        post("step2/hospital/create-return", { eventType: "BIRTH", eventDate: today, sex: "M", motherUin: mother.uin }),
+      );
+      const { requestId } = await ok(post("step2/hospital/send-return", { hospitalReturnNo }));
+      await whileFailing(pools.nprNid, "person_relationships", () => post("step2/civil/approve", { requestId }));
+      // Fails after the relationship is recorded, so the retry brings another certificate number.
+      await whileFailing(pools.hospital, "vital_event_returns", () => post("step2/civil/approve", { requestId }));
+      const { uin, certificateNo } = await ok(post("step2/civil/approve", { requestId }));
+      const { relationships } = await ok(post("npr/relationships/lookup", { uin }));
+      assert.deepEqual(relationships.map((r: any) => [r.uin, r.certificateNo]), [[mother.uin, certificateNo]]);
+    },
+
+    "a birth needs parents who are registered, and two different people": async () => {
+      const mother = await islander();
+      const create = (parents: object) =>
+        post("step2/hospital/create-return", { eventType: "BIRTH", eventDate: today, sex: "F", ...parents });
+      await refused(create({ motherUin: "UIN-NONE" }), 404, /Mother UIN-NONE is not in the population registry/);
+      await refused(create({ motherUin: mother.uin, fatherUin: "UIN-NONE" }), 404, /Father UIN-NONE/);
+      await refused(create({ motherUin: mother.uin, fatherUin: mother.uin }), 400, /different people/);
+
+      // A return from before that check is marked as unmatched, and can't be approved.
+      const { hospitalReturnNo } = await ok(create({ motherUin: mother.uin }));
+      await pools.hospital.query("UPDATE vital_event_returns SET mother_uin = 'UIN-NONE' WHERE hospital_return_no = $1", [hospitalReturnNo]);
+      const { requestId } = await ok(post("step2/hospital/send-return", { hospitalReturnNo }));
+      const [staged] = await rows(pools.civilRegistry, "SELECT verification_status FROM staged_vital_returns WHERE request_id = $1", requestId);
+      assert.equal(staged.verification_status, "NO_MATCH");
+      await refused(post("step2/civil/approve", { requestId }), 404, /PARENT_UIN_NOT_FOUND/);
+    },
+
+    "an endorsee is linked to the sponsor once approved, and stays linked when the permit ends": async () => {
+      const worker = await permit({ ...newPerson(ADULT), sex: "M" });
+      await refused(
+        submitPermit(newPerson(CHILD), { permitType: "ENDORSEE", sponsorPermitNo: worker.permitNo }),
+        400,
+        /sponsorRelationship is required/,
+      );
+      await refused(submitPermit(newPerson(ADULT), { sponsorRelationship: "SPOUSE" }), 400, /only apply to endorsee/);
+
+      const { applicationNo } = await ok(submitPermit(newPerson(ADULT), asEndorsee(worker, "SPOUSE")));
+      assert.deepEqual(await family(worker.uin), []);
+      const certificateNo = unique("MARRIAGE");
+      const wife = await ok(
+        approvePermit(applicationNo, { abisSearchRef: unique("ABIS"), relationshipCertificateNo: certificateNo }),
+      );
+      const child = await endorsee(worker);
+      const other = await ok(submitPermit(newPerson(CHILD), asEndorsee(worker, "OTHER")));
+      await refused(approvePermit(other.applicationNo, { relationshipCertificateNo: "X" }), 400, /only applies to the spouse or child/);
+      const stepchild = await ok(approvePermit(other.applicationNo, {}));
+
+      const expected = [`DAUGHTER ${child.uin} DECLARED`, `WIFE ${wife.uin} CERTIFICATE`];
+      assert.deepEqual(await family(worker.uin), expected);
+      assert.deepEqual(await family(wife.uin), [`HUSBAND ${worker.uin} CERTIFICATE`]);
+      assert.deepEqual(await family(stepchild.uin), []);
+      assert.equal((await person(child.uin)).father_uin, worker.uin);
+      await ok(withdraw(worker.permitNo));
+      assert.deepEqual(await family(worker.uin), expected);
+    },
+
+    "a renewal can prove a declared relationship, but never weakens one": async () => {
+      const worker = await permit(newPerson(ADULT));
+      const child = await endorsee(worker);
+      const renew = async (permitNo: string, decision: object): Promise<string> => {
+        const { applicationNo } = await ok(
+          post("immigration/renewals", { previousPermitNo: permitNo, validFrom: today, validUntil: inYears(1) }),
+        );
+        return (await ok(approvePermit(applicationNo, decision))).permitNo;
+      };
+      const renewed = await renew(child.permitNo, { relationshipCertificateNo: "FOREIGN-1" });
+      assert.deepEqual(await family(child.uin), [`MOTHER ${worker.uin} CERTIFICATE`]);
+      await renew(renewed, {});
+      assert.deepEqual(await family(child.uin), [`MOTHER ${worker.uin} CERTIFICATE`]);
+    },
+
+    "parents on an application matched to an existing person are kept": async () => {
+      const [mother, adult] = [await islander(), await islander()];
+      await ok(endStatus(adult.cardNo, "RENOUNCED"));
+      const { applicationNo } = await ok(submitPermit(adult.who, { motherUin: mother.uin }));
+      await ok(approvePermit(applicationNo, { matchedUin: adult.uin }));
+      assert.deepEqual(await family(adult.uin), [`MOTHER ${mother.uin} DECLARED`]);
+      assert.equal((await person(adult.uin)).mother_uin, mother.uin);
+
+      const self = await permit(newPerson(ADULT));
+      const own = await ok(submitPermit(self.who, { motherUin: self.uin, permitType: "HOME_OWNER" }));
+      await refused(approvePermit(own.applicationNo, { matchedUin: self.uin }), 400, /own parent/);
+    },
+
+    "a second mother is flagged, and the Civil Registry's record wins": async () => {
+      const [mother, worker] = [await permit(newPerson(ADULT)), await permit(newPerson(ADULT))];
+      const child = await birth({ motherUin: mother.uin });
+      const who = newPerson(today);
+      const { applicationNo } = await ok(
+        submitPermit(who, { ...asEndorsee(worker, "CHILD"), birthCertificateNo: child.certificateNo }),
+      );
+      await ok(approvePermit(applicationNo, { relationshipCertificateNo: "FOREIGN-2" }));
+      assert.deepEqual(
+        await family(child.uin),
+        [`MOTHER ${mother.uin} CIVIL_REGISTRY`, `MOTHER ${worker.uin} CERTIFICATE REVIEW`].sort(),
+      );
+      assert.equal((await person(child.uin)).mother_uin, mother.uin);
+    },
+
+    "two current spouses are both flagged, and a death ends the marriage but not parenthood": async () => {
+      const worker = await permit({ ...newPerson(ADULT), sex: "M" });
+      const first = await endorsee(worker, ADULT, "SPOUSE");
+      const second = await endorsee(worker, ADULT, "SPOUSE");
+      const child = await endorsee(worker);
+      for (const { uin } of [first, second]) {
+        assert.deepEqual(await family(uin), [`HUSBAND ${worker.uin} DECLARED REVIEW`]);
+      }
+      await death(first);
+      assert.deepEqual(await family(first.uin), [`HUSBAND ${worker.uin} DECLARED ENDED`]);
+      assert.deepEqual(await family(second.uin), [`HUSBAND ${worker.uin} DECLARED`]);
+      await death(worker);
+      assert.deepEqual(await family(second.uin), [`HUSBAND ${worker.uin} DECLARED ENDED`]);
+      assert.deepEqual(await family(child.uin), [`FATHER ${worker.uin} DECLARED`]);
+    },
+
+    "every lookup is recorded, and an unknown UIN is refused": async () => {
+      const { uin } = await islander();
+      const before = await audited("RELATIONSHIPS_VIEWED");
+      await family(uin);
+      await family(uin);
+      assert.equal(await audited("RELATIONSHIPS_VIEWED"), before + 2);
+      await refused(post("npr/relationships/lookup", { uin: "UIN-NONE" }), 404, /Not in the population registry/);
+    },
+  },
+
+  Portal: {
+    "an account needs the right password, and locks after repeated failures": async () => {
+      const couple = await portalUser("COUPLE");
+      assert.equal((await ok(couple.get("me"))).account.email, couple.email);
+      const account = { accountType: "COUPLE", fullName: "A", email: couple.email, password: PASSWORD };
+      await refused(post("portal/accounts", account), 409, /already an account/);
+      await refused(post("portal/accounts", { ...account, email: "x@example.test", password: "short" }), 400, /at least/);
+      const tryLogin = () => post("portal/login", { email: couple.email, password: "wrong-password" });
+      for (let i = 0; i < 5; i++) await refused(tryLogin(), 401, /Wrong email address or password/);
+      await refused(post("portal/login", { email: couple.email, password: PASSWORD }), 429, /Too many/);
+      const [stored] = await rows(pools.portal, "SELECT password_hash FROM accounts WHERE email = $1", couple.email);
+      assert.ok(!stored.password_hash.includes(PASSWORD));
+
+      await ok(couple.post("logout"));
+      await refused(couple.get("me"), 401, /Log in first/);
+      await refused(post("portal/marriage-applications", { parties: [visitor(), visitor()] }), 401, /Log in first/);
+    },
+
+    "a marriage officer can do nothing until the registry approves the account": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER", false);
+      const apply = { parties: [visitor(), visitor()], contactEmail: "c@example.test" };
+      await refused(officer.post("marriage-applications", apply), 403, /not approved/);
+      await refused(officer.get("licences/ML-1"), 403, /not approved/);
+    },
+  },
+
+  Marriage: {
+    "a couple applies with digital IDs, marries and downloads the certificate once": async () => {
+      const [bride, groom] = [await cardHolder("F"), await cardHolder("M")];
+      const couple = await portalUser("COUPLE");
+      await refused(
+        couple.post("marriage-applications", { parties: [bride.party, { ...groom.party, digitalId: bride.party.digitalId }] }),
+        403,
+        /don't match/,
+      );
+      await refused(couple.post("marriage-applications", { parties: [bride.party, visitor()] }), 403, /marriage officer or registrar/);
+      const { applicationNo } = await ok(couple.post("marriage-applications", { parties: [bride.party, groom.party] }));
+      await refused(couple.post("marriage-applications", { parties: [bride.party, groom.party] }), 409, /another marriage application/);
+
+      const { licenceNo } = await onlyOneSucceeds(() => registry(`marriage-applications/${applicationNo}/issue-licence`));
+      const [mine] = (await ok(couple.get("me"))).applications;
+      assert.deepEqual([mine.status, mine.licenceNo], ["LICENSED", licenceNo]);
+      assert.match(await ok(couple.get(`licences/${licenceNo}/document`)), /Marriage licence/);
+      await refused((await portalUser("COUPLE")).get(`licences/${licenceNo}/document`), 404, /not found/);
+      await refused(couple.post(`licences/${licenceNo}/marriage-record`, ceremony()), 403, /Only a marriage officer/);
+
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      assert.equal((await ok(officer.get(`licences/${licenceNo}`))).parties.length, 2);
+      const record = (details: object) => officer.post(`licences/${licenceNo}/marriage-record`, { ...ceremony(), ...details });
+      await refused(record({ marriageDate: inDays(-1) }), 409, /is valid from/);
+      await refused(record({ marriageDate: inDays(1) }), 400, /not in the future/);
+      await refused(record({ witnessTwo: "first witness" }), 400, /two different people/);
+      await ok(record({}));
+      assert.deepEqual(await family(bride.uin), []);
+
+      const { certificateNo } = await onlyOneSucceeds(() => registry(`marriage-applications/${applicationNo}/register`));
+      assert.deepEqual(await family(bride.uin), [`HUSBAND ${groom.uin} CIVIL_REGISTRY`]);
+      assert.deepEqual(await family(groom.uin), [`WIFE ${bride.uin} CIVIL_REGISTRY`]);
+      assert.equal(await maritalStatus(bride.uin), "MARRIED");
+
+      const code = await codeFor(certificateNo);
+      const download = (given: string) =>
+        fetch(`${BASE_URL}/api/v1/portal/certificates/download`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ certificateNo, code: given }),
+        });
+      assert.equal((await download("WRONGCODE2")).status, 403);
+      const certificate = await download(code);
+      assert.equal(certificate.status, 200);
+      assert.match(await certificate.text(), /Marriage certificate/);
+      assert.equal((await download(code)).status, 403);
+
+      await ok(post(`civil-registry/certificates/${certificateNo}/send-code`, { email: couple.email }));
+      assert.equal((await download(await codeFor(certificateNo))).status, 200);
+      await refused(couple.post("marriage-applications", { parties: [bride.party, groom.party] }), 409, /already married/);
+    },
+
+    "an officer vouches for visitors, who cannot marry twice": async () => {
+      const officer = await portalUser("REGISTRAR");
+      const [islanderBride, groom] = [await islander("DESCENT"), visitor()];
+      await refused(
+        officer.post("marriage-applications", { parties: [resident(islanderBride, CHILD), groom], contactEmail: "c@example.test" }),
+        409,
+        /different date of birth/,
+      );
+      await refused(
+        officer.post("marriage-applications", { parties: [resident(islanderBride), { ...groom, freeToMarryDocNo: "" }], contactEmail: "c@example.test" }),
+        400,
+        /freeToMarryDocNo is required/,
+      );
+      await refused(officer.post("marriage-applications", { parties: [resident(islanderBride), groom] }), 400, /contactEmail is required/);
+      await marry(officer, [resident(islanderBride), groom]);
+      // The NPR only links people who have a UIN, but knows that she is married.
+      assert.deepEqual(await family(islanderBride.uin), []);
+      assert.equal(await maritalStatus(islanderBride.uin), "MARRIED");
+      for (const again of [resident(islanderBride), groom]) {
+        await refused(
+          officer.post("marriage-applications", { parties: [again, visitor()], contactEmail: "c@example.test" }),
+          409,
+          /already married/,
+        );
+      }
+      // A marriage is neither a birth nor a death, so it must not enrol anyone at NHIP.
+      await ok(post("step2/nhip/sync"));
+      assert.equal(await nhipMember(islanderBride.uin), undefined);
+    },
+
+    "close relatives, children and the dead cannot marry": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      const apply = (...parties: object[]) =>
+        officer.post("marriage-applications", { parties, contactEmail: "c@example.test" });
+      const mother = await islander("DESCENT", newPerson(inYears(-60)));
+      const [a, b] = [await birth({ motherUin: mother.uin }, inYears(-30)), await birth({ motherUin: mother.uin }, inYears(-28))];
+      await ok(nameChild(a.certificateNo, "Sister"));
+      await ok(nameChild(b.certificateNo, "Brother"));
+      await refused(apply(resident(a, inYears(-30)), resident(b, inYears(-28))), 409, /too closely related/);
+      await refused(apply(resident(a, inYears(-30)), resident(mother, inYears(-60))), 409, /too closely related/);
+      await refused(apply({ ...visitor(), dateOfBirth: inYears(-17) }, visitor()), 409, /under 18/);
+      const same = visitor();
+      await refused(apply(same, same), 400, /two different people/);
+      await death(b);
+      await refused(apply(resident(b, inYears(-28)), visitor()), 409, /registered as deceased/);
+    },
+
+    "a registrar can refuse a licence and return a marriage record": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      const parties = [visitor(), visitor()];
+      const apply = () => officer.post("marriage-applications", { parties, contactEmail: "c@example.test" });
+      const first = await ok(apply());
+      await refused(registry(`marriage-applications/${first.applicationNo}/reject`, { reason: " " }), 400, /reason is required/);
+      await ok(registry(`marriage-applications/${first.applicationNo}/reject`, { reason: "Wrong document" }));
+      await refused(registry(`marriage-applications/${first.applicationNo}/issue-licence`), 409, /is rejected/);
+
+      const { applicationNo, licenceNo } = await solemnize(officer, parties);
+      await ok(registry(`marriage-applications/${applicationNo}/return`, { reason: "Witness name missing" }));
+      await refused(registry(`marriage-applications/${applicationNo}/register`), 409, /is licensed/);
+      await ok(officer.post(`licences/${licenceNo}/marriage-record`, ceremony()));
+      await ok(registry(`marriage-applications/${applicationNo}/register`));
+    },
+
+    "a registration that fails can be retried, and a death ends the marriage": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      const [wife, husband] = [await islander("DESCENT"), await islander("DESCENT", { ...newPerson(ADULT), sex: "M" })];
+      const { applicationNo } = await solemnize(officer, [resident(wife), resident(husband)]);
+      const register = () => registry(`marriage-applications/${applicationNo}/register`);
+      await whileFailing(pools.nprNid, "vital_events", register);
+      assert.deepEqual(await family(wife.uin), []);
+      // Fails after the NPR has the marriage, as if the Civil Registry's own commit were lost.
+      await whileFailing(pool, "audit_logs", register);
+      const { certificateNo } = await ok(register());
+      const { relationships } = await ok(post("npr/relationships/lookup", { uin: wife.uin }));
+      assert.deepEqual(relationships.map((r: any) => r.certificateNo), [certificateNo]);
+
+      await death(husband);
+      assert.deepEqual(await family(wife.uin), [`HUSBAND ${husband.uin} CIVIL_REGISTRY ENDED`]);
+      assert.equal(await maritalStatus(wife.uin), "WIDOWED");
+      await marry(officer, [resident(wife), visitor()]);
+    },
+
+    "a permit renewal does not undo a registered marriage": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      const worker = await permit(newPerson(ADULT));
+      await marry(officer, [resident(worker), visitor()]);
+      const { applicationNo } = await ok(
+        post("immigration/renewals", { previousPermitNo: worker.permitNo, validFrom: today, validUntil: inYears(1) }),
+      );
+      await ok(approvePermit(applicationNo, {}));
+      assert.equal(await maritalStatus(worker.uin), "MARRIED");
+    },
+  },
+
+  Divorce: {
+    "a confirmed decree ends the marriage and shows both are free to marry": async () => {
+      const officer = await portalUser("MARRIAGE_OFFICER");
+      const [wife, husband] = [await islander("DESCENT"), await islander("DESCENT", { ...newPerson(ADULT), sex: "M" })];
+      const marriage = await marry(officer, [resident(wife), resident(husband)]);
+      const given = { marriageCertificateNo: marriage.certificateNo };
+      await refused(decree({ ...given, decreeDate: inDays(-1) }), 409, /before the marriage/);
+      await refused(decree({ partyOneUin: wife.uin, partyTwoUin: husband.uin, marriagePlace: "Abroad" }), 409, /use marriage certificate/);
+      const { divorceRegNo } = await ok(decree(given));
+      assert.deepEqual(await family(wife.uin), [`HUSBAND ${husband.uin} CIVIL_REGISTRY`]);
+
+      const confirm = (officerId: string) => registry(`divorces/${divorceRegNo}/confirm`, { officerId, email: "d@example.test" });
+      await refused(confirm("cr-test"), 409, /Someone other than/);
+      await whileFailing(pools.nprNid, "vital_events", () => confirm("RG-TEST"));
+      const out = await onlyOneSucceeds(() => confirm("RG-TEST"));
+      assert.equal(out.noImpediment.length, 2);
+      assert.match(await viewCertificate(out.certificateNo), /Divorce certificate/);
+      assert.match(await viewCertificate(out.noImpediment[0].certificateNo), /no impediment/);
+      assert.ok(await codeFor(out.certificateNo));
+      assert.deepEqual(await family(wife.uin), [`HUSBAND ${husband.uin} CIVIL_REGISTRY ENDED`]);
+      assert.equal(await maritalStatus(husband.uin), "DIVORCED");
+      await refused(decree(given), 409, /already ended/);
+      await marry(officer, [resident(wife), visitor()]);
+    },
+
+    "a decree can cover a marriage abroad, be cancelled, and is captured once": async () => {
+      const worker = await permit({ ...newPerson(ADULT), sex: "M" });
+      const wife = await endorsee(worker, ADULT, "SPOUSE");
+      const decreeNo = unique("FD");
+      const capture = () => decree({ decreeNo, partyOneUin: worker.uin, partyTwoUin: wife.uin, marriagePlace: "Kingston, Jamaica" });
+      const first = await ok(capture());
+      await refused(capture(), 409, /already been captured/);
+      await ok(registry(`divorces/${first.divorceRegNo}/cancel`));
+      const { divorceRegNo } = await ok(capture());
+      await ok(registry(`divorces/${divorceRegNo}/confirm`, { officerId: "RG-TEST" }));
+      const ended = [`HUSBAND ${worker.uin} DECLARED ENDED`];
+      assert.deepEqual(await family(wife.uin), ended);
+
+      // The renewal still names the sponsor as her husband.
+      const { applicationNo } = await ok(
+        post("immigration/renewals", { previousPermitNo: wife.permitNo, validFrom: today, validUntil: inYears(1) }),
+      );
+      await ok(approvePermit(applicationNo, {}));
+      assert.deepEqual(await family(wife.uin), ended);
+      assert.equal(await maritalStatus(wife.uin), "DIVORCED");
+
+      const [one, two] = [await islander(), await islander("DESCENT", { ...newPerson(ADULT), sex: "M" })];
+      const unknown = await ok(decree({ partyOneUin: one.uin, partyTwoUin: two.uin, marriagePlace: "Nassau" }));
+      await ok(registry(`divorces/${unknown.divorceRegNo}/confirm`, { officerId: "RG-TEST" }));
+      assert.deepEqual(await family(one.uin), [`HUSBAND ${two.uin} CIVIL_REGISTRY ENDED`]);
+      const visitorSpouse = await ok(decree({ partyOneUin: one.uin, partyTwoName: "Someone Abroad", marriagePlace: "Nassau" }));
+      const { noImpediment } = await ok(registry(`divorces/${visitorSpouse.divorceRegNo}/confirm`, { officerId: "RG-TEST" }));
+      assert.equal(noImpediment.length, 1);
+    },
+  },
+
+  Adoption: {
+    "a child born here gets the new name, parents and certificates": async () => {
+      const [birthMother, mother, father] = [await islander(), await islander(), await islander("DESCENT", { ...newPerson(ADULT), sex: "M" })];
+      const child = await birth({ motherUin: birthMother.uin });
+      const details = { bornInTci: true, uin: child.uin, dateOfBirth: today };
+      const parents = [asParent(mother), asParent(father)];
+      await refused(adopt(details, parents), 409, /Register the name/);
+      await ok(nameChild(child.certificateNo, "Oldname"));
+      await refused(adopt({ ...details, dateOfBirth: inDays(-1) }, parents), 409, /different date of birth/);
+      await refused(adopt(details, [asParent(birthMother)]), 409, /already the child's parent/);
+      await refused(adopt(details, [asParent(mother), asParent(mother)]), 400, /two different people/);
+      const otherCard = (await ok(enrol(mother, biometrics()))).cardNo;
+      await refused(adopt(details, [{ ...asParent(father), identityDocumentNo: otherCard }]), 409, /does not belong/);
+
+      const decreeNo = unique("AO");
+      const register = () => adopt(details, [{ ...asParent(mother), identityDocumentNo: otherCard }, asParent(father)], { decreeNo, email: "p@example.test" });
+      await whileFailing(pools.nprNid, "vital_events", register);
+      assert.deepEqual(await family(child.uin), [`MOTHER ${birthMother.uin} CIVIL_REGISTRY`]);
+      const adopted = await ok(register());
+      assert.deepEqual(
+        await family(child.uin),
+        [`FATHER ${father.uin} CIVIL_REGISTRY`, `MOTHER ${mother.uin} CIVIL_REGISTRY`].sort(),
+      );
+      // Neither the child nor the birth mother shows the other any more.
+      assert.deepEqual(await family(birthMother.uin), []);
+      const now = await person(child.uin);
+      assert.deepEqual([now.full_name, now.mother_uin, now.father_uin], ["Newname Adopted", mother.uin, father.uin]);
+      assert.equal(now.islander_status, "ISLANDER");
+
+      assert.match(await viewCertificate(adopted.certificateNo), /Adoption certificate/);
+      const birthCertificate = await viewCertificate(adopted.birthCertificateNo);
+      assert.match(birthCertificate, /Newname Adopted/);
+      assert.doesNotMatch(birthCertificate, /adoption|Oldname/i);
+      assert.ok(await codeFor(adopted.birthCertificateNo));
+      const state: any = await (await fetch(`${BASE_URL}/api/v1/step2/state`)).json();
+      assert.deepEqual(
+        state.birthRecords.filter((b: any) => b.child_uin === child.uin).map((b: any) => b.certificate_no),
+        [adopted.birthCertificateNo],
+      );
+      await refused(register(), 409, /already registered/);
+    },
+
+    "a birth parent stays a parent when a step-parent adopts": async () => {
+      const [mother, birthFather, stepfather] = [
+        await islander(),
+        await islander("DESCENT", { ...newPerson(ADULT), sex: "M" }),
+        await islander("DESCENT", { ...newPerson(ADULT), sex: "M" }),
+      ];
+      const child = await birth({ motherUin: mother.uin, fatherUin: birthFather.uin });
+      await ok(nameChild(child.certificateNo, "Stepchild"));
+      await ok(adopt({ bornInTci: true, uin: child.uin, dateOfBirth: today }, [asParent(mother, false), asParent(stepfather)]));
+      assert.deepEqual(
+        await family(child.uin),
+        [`FATHER ${stepfather.uin} CIVIL_REGISTRY`, `MOTHER ${mother.uin} CIVIL_REGISTRY`].sort(),
+      );
+      const { relationships } = await ok(post("npr/relationships/lookup", { uin: child.uin }));
+      const held = relationships.find((r: any) => r.uin === mother.uin);
+      assert.equal(held.certificateNo, child.certificateNo);
+    },
+
+    "a child born abroad gets a UIN, after the duplicate check": async () => {
+      const mother = await islander();
+      const child = {
+        bornInTci: false,
+        previousName: unique("Child Abroad"),
+        dateOfBirth: CHILD,
+        sex: "M",
+        placeOfBirth: "Cap-Haïtien, Haiti",
+        citizenship: "Haitian",
+      };
+      const adopted = await ok(adopt(child, [asParent(mother)]));
+      const now = await person(adopted.uin);
+      assert.deepEqual([now.full_name, now.citizenship, now.islander_status], ["Newname Adopted", "Turks and Caicos Islands", "ISLANDER"]);
+      assert.deepEqual(await family(adopted.uin), [`MOTHER ${mother.uin} CIVIL_REGISTRY`]);
+      assert.match(await viewCertificate(adopted.birthCertificateNo), /Cap-Haïtien, Haiti/);
+
+      const twelve = { ...child, previousName: unique("Older"), dateOfBirth: inYears(-13) };
+      await refused(adopt(twelve, [asParent(mother)]), 422, /BIOMETRIC_DEDUP_REQUIRED/);
+      await ok(adopt({ ...twelve, abisSearchRef: unique("ABIS") }, [asParent(mother)]));
+      await refused(adopt({ ...child, dateOfBirth: inYears(-18) }, [asParent(mother)]), 409, /already 18/);
+    },
+
+    "a permit holder's child keeps their UIN, and the adopted name survives a renewal": async () => {
+      const [worker, mother] = [await permit(newPerson(ADULT)), await permit(newPerson(ADULT))];
+      const held = await endorsee(worker);
+      const child = {
+        bornInTci: false,
+        previousName: `${held.who.firstName} ${held.who.surname}`,
+        dateOfBirth: CHILD,
+        sex: "F",
+        placeOfBirth: "Kingston, Jamaica",
+      };
+      const refusal = await refused(adopt(child, [asParent(mother)]), 409, /POSSIBLE_DUPLICATE/);
+      assert.deepEqual(refusal.candidates.map((c: any) => c.uin), [held.uin]);
+      const adopted = await ok(adopt({ ...child, matchedUin: held.uin }, [asParent(mother)]));
+      assert.equal(adopted.uin, held.uin);
+
+      const { applicationNo } = await ok(
+        post("immigration/renewals", { previousPermitNo: held.permitNo, validFrom: today, validUntil: inYears(1) }),
+      );
+      await ok(approvePermit(applicationNo, {}));
+      assert.equal((await person(held.uin)).full_name, "Newname Adopted");
+      assert.deepEqual(await family(held.uin), [`MOTHER ${mother.uin} CIVIL_REGISTRY`]);
+      // Adopted by a permit holder, so not an Islander.
+      assert.equal((await person(held.uin)).islander_status, null);
+      assert.equal(adopted.islanderCardNo, null);
+    },
+
+    "a child adopted by an Islander becomes one from the decree, and their permit ends": async () => {
+      const [worker, mother] = [await permit(newPerson(ADULT)), await islander()];
+      const held = await endorsee(worker);
+      const child = {
+        bornInTci: false,
+        previousName: `${held.who.firstName} ${held.who.surname}`,
+        dateOfBirth: CHILD,
+        sex: "F",
+        placeOfBirth: "Kingston, Jamaica",
+        matchedUin: held.uin,
+      };
+      const decreeNo = unique("AO");
+      const decreeDate = inDays(-20);
+      const register = () => adopt(child, [asParent(mother)], { decreeNo, decreeDate });
+      // Fails after the Civil Registry's and some of the other agencies' writes.
+      await whileFailing(pools.nib, "nib_members", register);
+      const adopted = await ok(register());
+      assert.ok(adopted.islanderCardNo && adopted.nidCardNo && adopted.nibMemberNo);
+      assert.equal(await activeIslanderCard(held.uin), adopted.islanderCardNo);
+      const cards = await rows(
+        pools.islanderStatus,
+        "SELECT qualifying_route, first_name, relative_relation FROM islander_status_applications WHERE uin = $1",
+        held.uin,
+      );
+      assert.deepEqual(cards, [{ qualifying_route: "ADOPTION", first_name: "Newname", relative_relation: "PARENT" }]);
+      const [permitNow] = await rows(pools.immigration, "SELECT status FROM permits WHERE permit_no = $1", held.permitNo);
+      assert.equal(permitNow.status, "SUPERSEDED");
+      const events = await rows(
+        pools.nprNid,
+        "SELECT effective_date::text AS date FROM residency_events WHERE uin = $1 AND event_type = 'ISLANDER_STATUS_GRANTED'",
+        held.uin,
+      );
+      assert.deepEqual(events, [{ date: decreeDate }]);
+
+      // Giving up the status puts the earlier citizenship back; a new adoption grants it again.
+      await ok(endStatus(adopted.islanderCardNo, "RENOUNCED"));
+      assert.equal((await person(held.uin)).islander_status, "RENOUNCED");
+      const again = await ok(
+        adopt({ bornInTci: true, uin: held.uin, dateOfBirth: CHILD }, [asParent(await islander())]),
+      );
+      assert.equal((await person(held.uin)).islander_status, "ISLANDER");
+      assert.notEqual(again.islanderCardNo, adopted.islanderCardNo);
+    },
+
+    "only an adopter who was an Islander on the day of the decree passes the status on": async () => {
+      const abroad = (dateOfBirth = CHILD) => ({
+        bornInTci: false,
+        previousName: unique("Child"),
+        dateOfBirth,
+        sex: "F",
+        placeOfBirth: "Nassau, Bahamas",
+      });
+      const status = async (uin: string) => (await person(uin)).islander_status;
+
+      // Became an Islander by descent today, after the decree.
+      const later = await islander("DESCENT");
+      const early = await ok(adopt(abroad(), [asParent(later)], { decreeDate: inDays(-1) }));
+      assert.equal(await status(early.uin), null);
+
+      // The Islander is the birth parent who stays; the one adopting is a permit holder.
+      const [mother, stepfather] = [await islander(), await permit({ ...newPerson(ADULT), sex: "M" })];
+      await refused(adopt(abroad(), [asParent(mother, false)]), 400, /At least one parent must be adopting/);
+      const stepchild = await ok(adopt(abroad(), [asParent(mother, false), asParent(stepfather)]));
+      assert.equal(await status(stepchild.uin), null);
+      const basis = await rows(
+        pools.nprNid,
+        "SELECT person_uin, basis FROM person_relationships WHERE related_uin = $1 AND end_date IS NULL",
+        stepchild.uin,
+      );
+      assert.equal(basis.find((r) => r.person_uin === mother.uin)!.basis, "BIRTH");
+      assert.equal(basis.find((r) => r.person_uin === stepfather.uin)!.basis, "ADOPTION");
+
+      // Someone who gave up the status can't pass it on afterwards.
+      const former = await islander();
+      await ok(endStatus(former.cardNo, "RENOUNCED"));
+      const none = await ok(adopt(abroad(), [asParent(former)]));
+      assert.equal(await status(none.uin), null);
+
+      // From 12 there is an Islander card, but the NID card needs an enrolment in person.
+      const teenager = await ok(adopt({ ...abroad(inYears(-13)), abisSearchRef: unique("ABIS") }, [asParent(mother)]));
+      assert.equal(await status(teenager.uin), "ISLANDER");
+      assert.ok(teenager.islanderCardNo);
+      assert.equal(teenager.nidCardNo, null);
     },
   },
 

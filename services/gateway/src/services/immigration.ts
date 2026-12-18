@@ -18,11 +18,16 @@ import {
   type PermitStatus,
   type ResidencyEventType,
 } from "./nprResidency.js";
+import { recordParents, recordSponsorFamily } from "./relationships.js";
 import { allocateUin, isCalendarDate, todayInTci } from "./uinAllocator.js";
 
 export const PERMIT_TYPES = ["WORK", "ENDORSEE", "HOME_OWNER"] as const;
 export type PermitType = (typeof PERMIT_TYPES)[number];
 export const MARITAL_STATUSES = ["SINGLE", "MARRIED", "SEPARATED", "DIVORCED", "WIDOWED"] as const;
+
+/** What an endorsee is to their sponsor. OTHER, such as a stepchild, makes no legal relationship. */
+export const SPONSOR_RELATIONSHIPS = ["SPOUSE", "CHILD", "OTHER"] as const;
+export type SponsorRelationship = (typeof SPONSOR_RELATIONSHIPS)[number];
 
 const PERMIT_PREFIX: Record<PermitType, string> = { WORK: "WP", ENDORSEE: "EP", HOME_OWNER: "HO" };
 
@@ -41,6 +46,8 @@ export interface NewApplication extends PersonDetails {
   sex: "M" | "F" | "U";
   dateOfBirth: string;
   sponsorPermitNo?: string | null;
+  /** Required for an endorsee permit. */
+  sponsorRelationship?: SponsorRelationship | null;
   motherUin?: string | null;
   fatherUin?: string | null;
   /** For someone born in the TCI, who already has a UIN from birth. */
@@ -51,8 +58,15 @@ export interface NewApplication extends PersonDetails {
 
 export interface RenewalApplication extends Partial<PersonDetails> {
   previousPermitNo: string;
+  /** Endorsee permits: kept from the last application if left out. */
+  sponsorRelationship?: SponsorRelationship | null;
   validFrom: string;
   validUntil: string;
+}
+
+export interface PermitDecision extends ApprovalDecision {
+  /** The marriage or birth certificate that proves an endorsee's relationship to the sponsor. */
+  relationshipCertificateNo?: string | null;
 }
 
 interface ApplicationRow {
@@ -61,6 +75,7 @@ interface ApplicationRow {
   permit_type: PermitType;
   previous_permit_no: string | null;
   sponsor_permit_no: string | null;
+  sponsor_relationship: SponsorRelationship | null;
   first_name: string;
   middle_name: string | null;
   surname: string;
@@ -141,8 +156,8 @@ async function insertApplication(
     `INSERT INTO permit_applications (
        id, application_no, application_type, permit_type, previous_permit_no, sponsor_permit_no,
        first_name, middle_name, surname, sex, date_of_birth, citizenship, marital_status, address,
-       mother_uin, father_uin, birth_certificate_no, valid_from, valid_until
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+       mother_uin, father_uin, birth_certificate_no, valid_from, valid_until, sponsor_relationship
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
     [
       id,
       applicationNo,
@@ -163,6 +178,7 @@ async function insertApplication(
       row.birth_certificate_no,
       row.valid_from,
       row.valid_until,
+      row.sponsor_relationship,
     ],
   );
   return { applicationNo, status: "SUBMITTED" };
@@ -175,10 +191,13 @@ export async function submitNewApplication(pools: AgencyPools, input: NewApplica
   }
   const sponsorPermitNo = clean(input.sponsorPermitNo);
   if (input.permitType === "ENDORSEE") {
+    if (!input.sponsorRelationship) {
+      throw new AgencyError(400, "sponsorRelationship is required for an endorsee permit");
+    }
     if (!sponsorPermitNo) throw new AgencyError(400, "sponsorPermitNo is required for an endorsee permit");
     await requireActiveSponsor(pools.immigration, sponsorPermitNo, input.validUntil);
-  } else if (sponsorPermitNo) {
-    throw new AgencyError(400, "sponsorPermitNo only applies to endorsee permits");
+  } else if (sponsorPermitNo || input.sponsorRelationship) {
+    throw new AgencyError(400, "sponsorPermitNo and sponsorRelationship only apply to endorsee permits");
   }
   // Refused here, because an unknown certificate could lead to a second UIN.
   const birthCertificateNo = clean(input.birthCertificateNo);
@@ -191,6 +210,7 @@ export async function submitNewApplication(pools: AgencyPools, input: NewApplica
     permit_type: input.permitType,
     previous_permit_no: null,
     sponsor_permit_no: sponsorPermitNo,
+    sponsor_relationship: input.sponsorRelationship ?? null,
     first_name: required(input.firstName, "firstName"),
     middle_name: clean(input.middleName),
     surname: required(input.surname, "surname"),
@@ -232,12 +252,15 @@ export async function submitRenewal(pools: AgencyPools, input: RenewalApplicatio
   ).rows[0]!;
   if (prior.sponsor_permit_no) {
     await requireActiveSponsor(pools.immigration, prior.sponsor_permit_no, input.validUntil);
+  } else if (input.sponsorRelationship) {
+    throw new AgencyError(400, "sponsorRelationship only applies to endorsee permits");
   }
 
   return insertApplication(pools.immigration, {
     ...prior,
     application_type: "RENEWAL",
     previous_permit_no: permitNo,
+    sponsor_relationship: input.sponsorRelationship ?? prior.sponsor_relationship,
     first_name: clean(input.firstName) ?? prior.first_name,
     // null clears the middle name; leaving it out keeps it.
     middle_name: input.middleName === undefined ? prior.middle_name : clean(input.middleName),
@@ -323,9 +346,10 @@ async function publish(
 export async function approveApplication(
   pools: AgencyPools,
   applicationNo: string,
-  decision: ApprovalDecision,
+  decision: PermitDecision,
 ) {
   const officerId = required(decision.officerId, "officerId");
+  const relationshipCertificateNo = clean(decision.relationshipCertificateNo);
 
   return inTransaction(pools.immigration, async (client) => {
     const application = await lockSubmitted(client, applicationNo);
@@ -335,6 +359,10 @@ export async function approveApplication(
     const sponsor = application.sponsor_permit_no
       ? await requireActiveSponsor(client, application.sponsor_permit_no, application.valid_until)
       : null;
+    const relationship = application.sponsor_relationship;
+    if (relationshipCertificateNo && relationship !== "SPOUSE" && relationship !== "CHILD") {
+      throw new AgencyError(400, "relationshipCertificateNo only applies to the spouse or child of a sponsor");
+    }
 
     let uin: string;
     let outcome: string;
@@ -374,6 +402,7 @@ export async function approveApplication(
       });
       uin = allocation.uin;
       outcome = allocation.outcome;
+      if (uin === sponsor?.uin) throw new AgencyError(409, `${uin} cannot be their own sponsor`);
 
       const held = await client.query<{ permit_no: string }>(
         "SELECT permit_no FROM permits WHERE uin = $1 AND permit_type = $2 AND status = 'ACTIVE'",
@@ -407,6 +436,31 @@ export async function approveApplication(
       application.valid_from,
       application.previous_permit_no,
     );
+    const source = { agency: "IMMIGRATION", ref: applicationNo, officerId } as const;
+    // A renewal carries the parents its first application already recorded.
+    if (!application.previous_permit_no) {
+      await recordParents(
+        pools,
+        {
+          uin,
+          dateOfBirth: application.date_of_birth,
+          motherUin: application.mother_uin,
+          fatherUin: application.father_uin,
+        },
+        { ...source, evidence: "DECLARED" },
+      );
+    }
+    if (sponsor && (relationship === "SPOUSE" || relationship === "CHILD")) {
+      await recordSponsorFamily(
+        pools,
+        { uin, dateOfBirth: application.date_of_birth, sponsorUin: sponsor.uin, relationship },
+        {
+          ...source,
+          evidence: relationshipCertificateNo ? "CERTIFICATE" : "DECLARED",
+          certificateNo: relationshipCertificateNo,
+        },
+      );
+    }
     return { applicationNo, permitNo, uin, outcome, validUntil: application.valid_until };
   });
 }
@@ -606,7 +660,7 @@ export async function immigrationState(pools: AgencyPools) {
   const [applications, permits, events] = await Promise.all([
     pools.immigration.query("SELECT * FROM permit_applications ORDER BY id DESC LIMIT 100"),
     pools.immigration.query(
-      `SELECT p.*, a.first_name, a.middle_name, a.surname
+      `SELECT p.*, a.first_name, a.middle_name, a.surname, a.sponsor_relationship
          FROM permits p JOIN permit_applications a USING (application_no)
         ORDER BY p.id DESC LIMIT 100`,
     ),

@@ -24,6 +24,7 @@ export function createAgencyPools(baseDatabaseUrl: string) {
     nid: createAgencyPool(baseDatabaseUrl, "db_nid"),
     nib: createAgencyPool(baseDatabaseUrl, "db_nib"),
     nhip: createAgencyPool(baseDatabaseUrl, "db_nhip"),
+    portal: createAgencyPool(baseDatabaseUrl, "db_portal"),
   };
 }
 

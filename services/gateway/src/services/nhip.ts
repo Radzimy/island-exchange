@@ -97,7 +97,7 @@ async function eventsToSend(pools: AgencyPools): Promise<VitalEvent[]> {
     `SELECT ve.event_id, ve.event_type, ve.uin, ve.event_date, ve.certificate_no, p.full_name, p.date_of_birth
        FROM vital_events ve
        LEFT JOIN persons p ON p.uin = ve.uin
-      WHERE NOT ve.nhip_synced
+      WHERE NOT ve.nhip_synced AND ve.event_type IN ('BIRTH_REGISTERED', 'DEATH_REGISTERED')
       ORDER BY ve.id`,
   );
   return res.rows;

@@ -13,11 +13,15 @@ import {
 } from "../services/uinAllocator.js";
 import { inTransaction } from "../transaction.js";
 import { AgencyError, required } from "../services/agencyCommon.js";
+import { endMarriageAtDeath, readRelationships, recordParents } from "../services/relationships.js";
+import { closeMarriageRecordsAtDeath } from "../services/marriages.js";
 import { grantStatusAtBirth, nameChild, type ChildName } from "../services/births.js";
 import { scheduleDailyUpdates } from "../services/dailyUpdates.js";
 import { changeDetails, DETAIL_FIELDS } from "../services/nprResidency.js";
-import { text } from "./agencySchemas.js";
+import { requiredText, text } from "./agencySchemas.js";
 import { dateFieldsScript } from "./dateFields.js";
+import { civilRegistryRoutes } from "./civilRegistry.js";
+import { portalRoutes } from "./portal.js";
 import { columnWidths, pageStyles } from "./pageStyles.js";
 import { immigrationRoutes } from "./immigration.js";
 import { islanderStatusRoutes } from "./islanderStatus.js";
@@ -114,6 +118,8 @@ export async function step2Routes(app: FastifyInstance) {
   await app.register(nidRoutes, { agencyPools });
   await app.register(nibRoutes, { agencyPools });
   await app.register(nhipRoutes, { agencyPools });
+  await app.register(civilRegistryRoutes, { agencyPools });
+  await app.register(portalRoutes, { agencyPools });
   scheduleDailyUpdates(app, agencyPools);
 
   app.post<{ Body: AllocateUinBody }>(
@@ -189,6 +195,8 @@ try {
         `SELECT id, birth_reg_no, certificate_no, child_uin, mother_uin, father_uin,
                 date_of_birth, sex, place_of_birth, status, created_at
          FROM birth_records
+         -- An adopted child's original certificate is not shown beside the revised one.
+         WHERE status <> 'SUPERSEDED'
          ORDER BY id DESC`
       ),
       agencyPools.civilRegistry.query(
@@ -265,11 +273,16 @@ app.post<{ Body: CreateReturnBody }>(
       reply.code(400);
       return { error: "eventDate must be a valid YYYY-MM-DD date that is not in the future" };
     }
-    if (fatherUin) {
-      const father = await agencyPools.nprNid.query("SELECT 1 FROM persons WHERE uin = $1", [fatherUin]);
-      if (father.rows.length === 0) {
+    if (motherUin && motherUin === fatherUin) {
+      reply.code(400);
+      return { error: "motherUin and fatherUin must be different people" };
+    }
+    for (const [parent, uin] of [["Mother", motherUin], ["Father", fatherUin]]) {
+      if (!uin) continue;
+      const known = await agencyPools.nprNid.query("SELECT 1 FROM persons WHERE uin = $1", [uin]);
+      if (known.rows.length === 0) {
         reply.code(404);
-        return { error: `Father ${fatherUin} is not in the population registry` };
+        return { error: `${parent} ${uin} is not in the population registry` };
       }
     }
 
@@ -311,7 +324,7 @@ async (req, reply) => {
   }
 
   const requestId = `REQ-STEP2-${Date.now()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-  let match: Record<string, unknown> = { status: "NOT_APPLICABLE" };
+  let match: Record<string, unknown> = { matched: false, status: "NOT_APPLICABLE" };
 
   if (ret.event_type === "BIRTH") {
     const mRes = await agencyPools.nprNid.query(
@@ -337,7 +350,7 @@ async (req, reply) => {
       request_id, source_system, hospital_return_no, event_type,
       subject_uin, mother_uin, father_uin, event_date, sex,
       verification_status, civil_status
-    ) VALUES ($1,'HOSPITAL_HMS',$2,$3,$4,$5,$6,$7,$8,'VERIFIED_MATCH','PENDING_APPROVAL')
+    ) VALUES ($1,'HOSPITAL_HMS',$2,$3,$4,$5,$6,$7,$8,$9,'PENDING_APPROVAL')
     ON CONFLICT (hospital_return_no) DO UPDATE SET
       request_id = EXCLUDED.request_id,
       verification_status = EXCLUDED.verification_status
@@ -351,6 +364,7 @@ async (req, reply) => {
       ret.father_uin,
       ret.event_date,
       ret.sex,
+      match.matched ? "VERIFIED_MATCH" : "NO_MATCH",
     ]
   );
   if (stagedRes.rowCount === 0) {
@@ -453,6 +467,23 @@ async (req, reply) => {
         [`EVT-${staged.hospital_return_no}`, generatedUin, staged.event_date, certNo]
       );
 
+      await recordParents(
+        agencyPools,
+        {
+          uin: allocation.uin,
+          dateOfBirth: staged.event_date,
+          motherUin: staged.mother_uin,
+          fatherUin: staged.father_uin,
+        },
+        {
+          evidence: "CIVIL_REGISTRY",
+          agency: "CIVIL_REGISTRY",
+          ref: staged.hospital_return_no,
+          certificateNo: certNo,
+          officerId: "CR-OFFICER-01",
+        }
+      );
+
       islander = await grantStatusAtBirth(agencyPools, {
         child_uin: generatedUin,
         mother_uin: staged.mother_uin,
@@ -476,6 +507,8 @@ async (req, reply) => {
          WHERE uin = $2`,
         [staged.event_date, staged.subject_uin]
       );
+      await endMarriageAtDeath(agencyPools, staged.subject_uin, staged.event_date);
+      await closeMarriageRecordsAtDeath(civil, staged.subject_uin, staged.event_date);
 
       await agencyPools.nprNid.query(
         `INSERT INTO vital_events (
@@ -531,6 +564,24 @@ app.post<{ Params: { certificateNo: string }; Body: ChildName }>(
   async (req) => nameChild(agencyPools, req.params.certificateNo, req.body)
 );
 
+// A person's family. Every lookup is recorded in the audit log.
+app.post<{ Body: { uin: string } }>(
+  "/api/v1/npr/relationships/lookup",
+  { schema: { body: requiredText("uin") } },
+  async (req) => {
+    const found = await readRelationships(agencyPools, required(req.body.uin, "uin"));
+    await appendAuditLog({
+      sourceSystem: "NPR",
+      targetSystem: "NPR",
+      action: "RELATIONSHIPS_VIEWED",
+      requestId: `${found.uin}:${crypto.randomUUID()}`,
+      uinOrRef: found.uin,
+      outcome: "SUCCESS",
+    });
+    return found;
+  }
+);
+
 // Makes a change to push, for trying out the NIB and NHIP pages.
 app.post<{ Body: { uin: string; field: (typeof DETAIL_FIELDS)[number]; value: string } }>(
   "/api/v1/npr/simulate-change",
@@ -582,7 +633,11 @@ ${pageStyles}
 ${columnWidths("hospital-box", [20, 12.5, 25, 22])}
 ${columnWidths("civil-box", [24, 20, 13, 23])}
 ${columnWidths("certs-box", [14, 32, 32])}
-${columnWidths("npr-box", [32, 44])}
+${columnWidths("npr-box", [31, 29, 22])}
+${columnWidths("family-box", [14, 23, 24, 21])}
+dialog { border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px; width: min(760px, 92vw); }
+dialog h2 { margin: 0 0 12px; font-size: 16px; }
+dialog button { margin-top: 12px; }
 ${columnWidths("nhip-box", [27, 28, 20])}
 ${columnWidths("queue-box", [9, 28, 29])}
 ${columnWidths("audit-box", [28, 25, 26])}
@@ -646,6 +701,11 @@ ${columnWidths("audit-box", [28, 25, 26])}
   <div id="audit-box" class="scroll">Loading...</div>
 </div>
 </div>
+<dialog id="family">
+  <h2 id="family-title"></h2>
+  <div id="family-box"></div>
+  <button class="secondary" onclick="document.getElementById('family').close()">Close</button>
+</dialog>
 <script>
 function showBanner(msg) {
   const el = document.getElementById("banner");
@@ -697,6 +757,19 @@ function escapeHtml(s) {
 }
 // Lets long codes such as SENT_TO_EXCHANGE wrap after an underscore instead of inside a word.
 const wrapCode = (code) => String(code).replaceAll("_", "_<wbr>");
+const EVIDENCE = { CIVIL_REGISTRY: "Civil Registry record", CERTIFICATE: "Certificate checked", DECLARED: "Declared only" };
+async function showFamily(uin) {
+  try {
+    const out = await api("/api/v1/npr/relationships/lookup", { uin });
+    document.getElementById("family-title").textContent = "Family of " + out.fullName + " (" + out.uin + ")";
+    document.getElementById("family-box").innerHTML = out.relationships.length === 0 ? "No relationships on record." :
+      "<table><tr><th>Relation</th><th>Name</th><th>UIN</th><th>Evidence</th><th>Status</th></tr>" +
+      out.relationships.map(r => "<tr><td>" + r.relation + "</td><td>" + escapeHtml(r.fullName) + "</td><td>" + r.uin + "</td><td>" +
+        EVIDENCE[r.evidence] + (r.certificateNo ? "<br>" + escapeHtml(r.certificateNo) : "") + "</td><td>" +
+        (r.endDate ? "Ended " + r.endDate : r.needsReview ? "Needs review" : "Current") + "</td></tr>").join("") + "</table>";
+    document.getElementById("family").showModal();
+  } catch (e) { showBanner("Error: " + e.message); }
+}
 async function syncNhip() {
   try {
     const out = await api("/api/v1/step2/nhip/sync", {});
@@ -724,8 +797,8 @@ async function loadState() {
       [...(s.birthRecords || []).map(b => "<tr><td>BIRTH</td><td>" + b.certificate_no + "</td><td>" + b.child_uin + "</td><td>" + String(b.date_of_birth).slice(0,10) + "</td></tr>"),
        ...(s.deathRecords || []).map(d => "<tr><td>DEATH</td><td>" + d.certificate_no + "</td><td>" + d.deceased_uin + "</td><td>" + String(d.date_of_death).slice(0,10) + "</td></tr>")].join("") + "</table>";
 
-    document.getElementById("npr-box").innerHTML = "<table><tr><th>UIN</th><th>Name</th><th>Life Status</th></tr>" +
-      (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + escapeHtml(p.full_name) + "</td><td><span class='badge'>" + p.life_status + "</span></td></tr>").join("") + "</table>";
+    document.getElementById("npr-box").innerHTML = "<table><tr><th>UIN</th><th>Name</th><th>Life Status</th><th>Family</th></tr>" +
+      (s.nprPeople || []).map(p => "<tr><td>" + p.uin + "</td><td>" + escapeHtml(p.full_name) + "</td><td><span class='badge'>" + p.life_status + "</span></td><td><button onclick='showFamily(" + JSON.stringify(p.uin) + ")'>View</button></td></tr>").join("") + "</table>";
 
     document.getElementById("nhip-box").innerHTML = "<table><tr><th>Member</th><th>UIN</th><th>Coverage</th><th>Hold</th></tr>" +
       (s.nhipMembers || []).map(m => "<tr><td>" + m.member_no + "</td><td>" + m.uin + "</td><td><span class='badge'>" + wrapCode(m.coverage_status) + "</span></td><td>" + wrapCode(m.hold_reason || "-") + "</td></tr>").join("") + "</table>";

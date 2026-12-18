@@ -6,14 +6,15 @@ import {
   immigrationState,
   MARITAL_STATUSES,
   PERMIT_TYPES,
+  SPONSOR_RELATIONSHIPS,
   rejectApplication,
   submitNewApplication,
   submitRenewal,
   withdrawPermit,
   type NewApplication,
+  type PermitDecision,
   type RenewalApplication,
 } from "../services/immigration.js";
-import type { ApprovalDecision } from "../services/agencyCommon.js";
 import { approvalSchema, nullableText, requiredText, text } from "./agencySchemas.js";
 import { immigrationPage } from "./immigrationPage.js";
 
@@ -24,6 +25,7 @@ const personProperties = {
   citizenship: text,
   maritalStatus: { type: "string", enum: MARITAL_STATUSES },
   address: text,
+  sponsorRelationship: { enum: [...SPONSOR_RELATIONSHIPS, null] },
   validFrom: text,
   validUntil: text,
 };
@@ -50,6 +52,11 @@ const renewalSchema = {
   type: "object",
   required: ["previousPermitNo", "validFrom", "validUntil"],
   properties: { ...personProperties, previousPermitNo: text },
+};
+
+const permitApprovalSchema = {
+  ...approvalSchema,
+  properties: { ...approvalSchema.properties, relationshipCertificateNo: nullableText },
 };
 
 export async function immigrationRoutes(app: FastifyInstance, opts: { agencyPools: AgencyPools }) {
@@ -80,9 +87,9 @@ export async function immigrationRoutes(app: FastifyInstance, opts: { agencyPool
     },
   );
 
-  app.post<{ Params: { applicationNo: string }; Body: ApprovalDecision }>(
+  app.post<{ Params: { applicationNo: string }; Body: PermitDecision }>(
     "/api/v1/immigration/applications/:applicationNo/approve",
-    { schema: { body: approvalSchema } },
+    { schema: { body: permitApprovalSchema } },
     async (req) => approveApplication(pools, req.params.applicationNo, req.body),
   );
 
