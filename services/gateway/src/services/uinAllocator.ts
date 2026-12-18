@@ -39,6 +39,11 @@ export interface AllocateUinInput {
     abisSearchRef?: string | null;
     matchedUin?: string | null;
   } | null;
+  /**
+   * CIVIL_REGISTRY only: a child born abroad and adopted in the TCI. Checked for duplicates
+   * like an applicant at the other entry points, as they may already have a UIN.
+   */
+  adoptedFromAbroad?: boolean;
   /** An officer's decision that the applicant is none of the possible duplicates found. */
   duplicateReview?: { reviewedBy: string; notDuplicateOf: string[] } | null;
 }
@@ -226,7 +231,7 @@ function normalize(input: AllocateUinInput) {
     throw new UinAllocationError(400, "INVALID_REQUEST", `entry_point must be one of ${ENTRY_POINTS.join(", ")}`);
   }
 
-  const isNewborn = input.entryPoint === "CIVIL_REGISTRY";
+  const isNewborn = input.entryPoint === "CIVIL_REGISTRY" && !input.adoptedFromAbroad;
   const abisSearchRef = clean(input.biometricDedup?.abisSearchRef);
   const matchedUin = clean(input.biometricDedup?.matchedUin);
 
@@ -253,6 +258,15 @@ function normalize(input: AllocateUinInput) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "full_name is required for a new UIN");
   }
 
+  const motherUin = clean(input.motherUin);
+  const fatherUin = clean(input.fatherUin);
+  if (motherUin && motherUin === fatherUin) {
+    throw new UinAllocationError(400, "INVALID_REQUEST", "mother_uin and father_uin must be different people");
+  }
+  if (matchedUin && (matchedUin === motherUin || matchedUin === fatherUin)) {
+    throw new UinAllocationError(400, "INVALID_REQUEST", `${matchedUin} cannot be their own parent`);
+  }
+
   const reviewedBy = clean(input.duplicateReview?.reviewedBy);
   if (input.duplicateReview && !reviewedBy) {
     throw new UinAllocationError(400, "INVALID_REQUEST", "duplicate_review needs reviewed_by");
@@ -265,13 +279,15 @@ function normalize(input: AllocateUinInput) {
     fullName,
     dateOfBirth,
     sex,
-    motherUin: clean(input.motherUin),
-    fatherUin: clean(input.fatherUin),
+    motherUin,
+    fatherUin,
     abisSearchCompleted: input.biometricDedup?.performed === true && abisSearchRef !== null,
     abisSearchRef,
     matchedUin,
     reviewedBy,
     notDuplicateOf: (input.duplicateReview?.notDuplicateOf ?? []).map((uin) => uin.trim()).sort(),
+    // Left out otherwise, so that the request hashes already stored stay the same.
+    ...(isNewborn || input.entryPoint !== "CIVIL_REGISTRY" ? {} : { adoptedFromAbroad: true }),
   };
 }
 
@@ -323,6 +339,19 @@ async function requireMatchedPerson(client: PoolClient, uin: string, dateOfBirth
   }
 }
 
+const parentsOf = (input: NormalizedInput): string[] =>
+  [input.motherUin, input.fatherUin].filter((uin) => uin !== null);
+
+async function requireKnownParents(client: PoolClient, input: NormalizedInput): Promise<void> {
+  const parentUins = parentsOf(input);
+  if (parentUins.length === 0) return;
+  const known = await client.query<{ uin: string }>("SELECT uin FROM persons WHERE uin = ANY($1)", [parentUins]);
+  const missing = parentUins.find((uin) => !known.rows.some((row) => row.uin === uin));
+  if (missing) {
+    throw new UinAllocationError(404, "PARENT_UIN_NOT_FOUND", `Parent ${missing} is not in the population registry`);
+  }
+}
+
 /**
  * Covers the people an ABIS search cannot find: compares date of birth, name and
  * parents' UINs with the registry. Any two of the three agreeing is a possible
@@ -341,15 +370,7 @@ async function checkRegistryDuplicates(
   // One check at a time, so two requests for the same person can't both find nothing.
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('uin_registry_duplicate_check', 0))");
 
-  const parentUins = [input.motherUin, input.fatherUin].filter((uin) => uin !== null);
-  if (parentUins.length > 0) {
-    const known = await client.query<{ uin: string }>("SELECT uin FROM persons WHERE uin = ANY($1)", [parentUins]);
-    const missing = parentUins.find((uin) => !known.rows.some((row) => row.uin === uin));
-    if (missing) {
-      throw new UinAllocationError(404, "PARENT_UIN_NOT_FOUND", `Parent ${missing} is not in the population registry`);
-    }
-  }
-
+  const parentUins = parentsOf(input);
   const res = await client.query<PossibleDuplicate>(
     `SELECT uin, full_name, date_of_birth::text AS date_of_birth, life_status
        FROM (SELECT p.*,
@@ -389,7 +410,7 @@ interface DuplicateCheck {
 }
 
 async function checkDuplicates(client: PoolClient, input: NormalizedInput): Promise<DuplicateCheck> {
-  if (input.entryPoint === "CIVIL_REGISTRY") return { biometricStatus: "DEFERRED_INFANT", clearedUins: [] };
+  if (input.entryPoint === "CIVIL_REGISTRY" && !input.adoptedFromAbroad) return { biometricStatus: "DEFERRED_INFANT", clearedUins: [] };
 
   if (input.matchedUin) {
     await requireMatchedPerson(client, input.matchedUin, input.dateOfBirth);
@@ -463,6 +484,7 @@ export async function allocateUin(nprPool: Pool, rawInput: AllocateUinInput): Pr
       return toAllocation(prior.rows[0], true);
     }
 
+    await requireKnownParents(client, input);
     const { biometricStatus, clearedUins } = await checkDuplicates(client, input);
     const uin = input.matchedUin ?? (await registerNewPerson(client, input));
 

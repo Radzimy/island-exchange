@@ -15,7 +15,8 @@ export const immigrationPage = agencyPage({
   <h2>New permit application</h2>
   <div class="scroll"><form id="new-form">
     <label>Permit type<select name="permitType"><option value="WORK">Work</option><option value="ENDORSEE">Endorsee (family)</option><option value="HOME_OWNER">Home Owner</option></select></label>
-    <label id="sponsor-field" hidden>Sponsor's work permit no.<input name="sponsorPermitNo" /></label>
+    <label class="endorsee-only" hidden>Sponsor's work permit no.<input name="sponsorPermitNo" /></label>
+    <label class="endorsee-only" hidden>Relationship to sponsor<select name="sponsorRelationship"><option value="">Choose…</option><option value="SPOUSE">Husband or wife</option><option value="CHILD">Son or daughter</option><option value="OTHER">Other, including stepchild</option></select></label>
     <label>First name<input name="firstName" required /></label>
     <label>Middle name<input name="middleName" /></label>
     <label>Surname<input name="surname" required /></label>
@@ -49,6 +50,7 @@ export const immigrationPage = agencyPage({
     <label>New address (if changed)<input name="address" /></label>
     <label>New surname (if changed)<input name="surname" /></label>
     <label>Marital status<select name="maritalStatus"><option value="">No change</option><option>SINGLE</option><option>MARRIED</option><option>SEPARATED</option><option>DIVORCED</option><option>WIDOWED</option></select></label>
+    <label id="renew-relationship">Relationship to sponsor<select name="sponsorRelationship"><option value="">No change</option><option value="SPOUSE">Husband or wife</option><option value="CHILD">Son or daughter</option><option value="OTHER">Other, including stepchild</option></select></label>
     <p id="renew-error" class="warn full" hidden></p>
     <div class="full"><button>Submit renewal</button><button type="button" class="secondary" data-close>Cancel</button></div>
   </form>
@@ -74,11 +76,13 @@ export const immigrationPage = agencyPage({
 }
 
 const newForm = $("new-form");
-newForm.permitType.onchange = () => { $("sponsor-field").hidden = newForm.permitType.value !== "ENDORSEE"; };
+newForm.permitType.onchange = () => {
+  document.querySelectorAll(".endorsee-only").forEach((el) => { el.hidden = newForm.permitType.value !== "ENDORSEE"; });
+};
 newForm.onsubmit = (ev) => {
   ev.preventDefault();
   const body = values(newForm);
-  if (body.permitType !== "ENDORSEE") delete body.sponsorPermitNo;
+  if (body.permitType !== "ENDORSEE") { delete body.sponsorPermitNo; delete body.sponsorRelationship; }
   act(async () => {
     const out = await api("applications", body);
     newForm.reset();
@@ -96,6 +100,7 @@ function openRenew(p) {
   current = p;
   $("renew-title").textContent = "Renew " + p.permit_no + " — " + nameOf(p);
   $("renew-form").reset();
+  $("renew-relationship").hidden = p.permit_type !== "ENDORSEE";
   $("renew-error").hidden = true;
   $("renew-dialog").showModal();
 }

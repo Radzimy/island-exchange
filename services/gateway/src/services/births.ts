@@ -2,11 +2,11 @@ import type { AgencyPools } from "../agencyPools.js";
 import { inTransaction } from "../transaction.js";
 import { appendAuditLog } from "./agencyAudit.js";
 import { AgencyError, clean, required } from "./agencyCommon.js";
-import { issueCardFromBirth } from "./islanderStatus.js";
+import { issueCardToChild, type ChildOfIslander } from "./islanderStatus.js";
 import { registerNamedChild } from "./nib.js";
 import { issueCardToNamedChild } from "./nid.js";
 import { ineligibility, readNprPersons } from "./nprPerson.js";
-import { findIslanderParent, recordChildName, recordIslanderAtBirth } from "./nprResidency.js";
+import { findIslanderParent, recordChildName, recordIslanderThroughParent } from "./nprResidency.js";
 
 export interface Birth {
   child_uin: string;
@@ -20,9 +20,29 @@ export interface Birth {
  * issued once they are named. Returns whether the child is an Islander. Safe to repeat.
  */
 export async function grantStatusAtBirth(pools: AgencyPools, birth: Birth): Promise<boolean> {
-  const parent = await findIslanderParent(pools.nprNid, birth);
+  const parent = await parentAtBirth(pools, birth);
   if (!parent) return false;
-  return recordIslanderAtBirth(pools.nprNid, birth.child_uin, birth.date_of_birth, parent.address);
+  return recordIslanderThroughParent(pools.nprNid, {
+    uin: birth.child_uin,
+    by: "BIRTH",
+    eventRef: `BIRTH-${birth.child_uin}`,
+    effectiveDate: birth.date_of_birth,
+    address: parent.address,
+  });
+}
+
+const parentAtBirth = (pools: AgencyPools, birth: Birth) =>
+  findIslanderParent(pools.nprNid, [birth.mother_uin, birth.father_uin], birth.date_of_birth);
+
+/**
+ * Issues a named child's Islander Status card, NID card and NIB membership, or updates
+ * the ones they have. From 12 the NID card needs biometrics, so they must enrol in person.
+ */
+export async function issueIslanderChildCards(pools: AgencyPools, child: ChildOfIslander, officerId: string) {
+  const islanderCardNo = await issueCardToChild(pools, child, officerId);
+  const nidCardNo = await issueCardToNamedChild(pools, child.uin, officerId);
+  const nibMemberNo = nidCardNo ? await registerNamedChild(pools, { uin: child.uin, officerId }) : null;
+  return { islanderCardNo, nidCardNo, nibMemberNo };
 }
 
 export interface ChildName {
@@ -47,12 +67,13 @@ export async function nameChild(pools: AgencyPools, certificateNo: string, input
 
   return inTransaction(pools.civilRegistry, async (client) => {
     const birth = (
-      await client.query<Birth & { first_name: string | null }>(
+      await client.query<Birth & { first_name: string | null; status: string }>(
         "SELECT * FROM birth_records WHERE certificate_no = $1 FOR UPDATE",
         [certificateNo],
       )
     ).rows[0];
     if (!birth) throw new AgencyError(404, `Birth certificate ${certificateNo} not found`);
+    if (birth.status === "SUPERSEDED") throw new AgencyError(409, `${certificateNo} has been replaced by a revised certificate`);
     if (birth.first_name) throw new AgencyError(409, `The child on ${certificateNo} already has a registered name`);
 
     await client.query(
@@ -78,11 +99,19 @@ export async function nameChild(pools: AgencyPools, certificateNo: string, input
     // A child who has died can still be named, but gets no cards.
     if (!isIslander || ineligibility((await readNprPersons(pools, [uin])).get(uin))) return named;
 
-    const islanderCardNo = await issueCardFromBirth(pools, birth, certificateNo, officerId);
-    const nidCardNo = await issueCardToNamedChild(pools, uin, officerId);
-    const nibMemberNo = nidCardNo
-      ? await registerNamedChild(pools, { uin, officerId })
-      : null;
-    return { certificateNo, uin, islanderCardNo, nidCardNo, nibMemberNo };
+    const cards = await issueIslanderChildCards(
+      pools,
+      {
+        uin,
+        route: "BORN_IN_TCI",
+        dateOfBirth: birth.date_of_birth,
+        motherUin: birth.mother_uin,
+        fatherUin: birth.father_uin,
+        parentName: (await parentAtBirth(pools, birth))?.full_name ?? null,
+        birthCertificateNo: certificateNo,
+      },
+      officerId,
+    );
+    return { certificateNo, uin, ...cards };
   });
 }
